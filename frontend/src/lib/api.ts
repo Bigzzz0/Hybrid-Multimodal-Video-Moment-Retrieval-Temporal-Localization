@@ -10,9 +10,29 @@ import {
   SystemTelemetry,
   CaptionStatus,
   SceneCaptionItem,
+  KinematicEventItem,
+  TriageAlertItem,
+  TriageAlertsResponse,
+  AlertReviewDecision,
+  AlertReviewEntry,
 } from "./types";
 
-export type { VideoMetadata, VideoKeyframeItem, VideoQAResult, UploadResponse, ProgressStatus, ClipExportResponse, SystemTelemetry, CaptionStatus, SceneCaptionItem };
+export type {
+  VideoMetadata,
+  VideoKeyframeItem,
+  VideoQAResult,
+  UploadResponse,
+  ProgressStatus,
+  ClipExportResponse,
+  SystemTelemetry,
+  CaptionStatus,
+  SceneCaptionItem,
+  KinematicEventItem,
+  TriageAlertItem,
+  TriageAlertsResponse,
+  AlertReviewDecision,
+  AlertReviewEntry,
+};
 
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
@@ -68,6 +88,28 @@ export const apiClient = {
 
   async getVideoScenes(videoId: string): Promise<SceneCaptionItem[]> {
     const res = await api.get<SceneCaptionItem[]>(`/videos/${videoId}/scenes`);
+    return res.data;
+  },
+
+  async getTriageAlerts(
+    videoId: string,
+    params?: {
+      minRisk?: number;
+      onlyHighRisk?: boolean;
+      actionTag?: string;
+      confirmedOnly?: boolean;
+    },
+    signal?: AbortSignal
+  ): Promise<TriageAlertsResponse> {
+    const queryParams: Record<string, string | number | boolean> = {};
+    if (params?.minRisk !== undefined) queryParams.min_risk = params.minRisk;
+    if (params?.onlyHighRisk !== undefined) queryParams.only_high_risk = params.onlyHighRisk;
+    if (params?.actionTag && params.actionTag !== "all") queryParams.action_tag = params.actionTag;
+    if (params?.confirmedOnly !== undefined) queryParams.confirmed_only = params.confirmedOnly;
+    const res = await api.get<TriageAlertsResponse>(`/videos/${videoId}/triage-alerts`, {
+      params: queryParams,
+      signal,
+    });
     return res.data;
   },
 

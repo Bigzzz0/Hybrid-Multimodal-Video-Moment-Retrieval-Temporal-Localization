@@ -1,43 +1,40 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from "react";
-import { X, AlertTriangle, Loader2, Trash2 } from "lucide-react";
-import { VideoMetadata, MomentItem, SearchResponse, VideoKeyframeItem } from "@/lib/types";
+import React, { useState, useEffect, useRef, useMemo } from "react";
+import { X } from "lucide-react";
+import { MomentItem, SearchResponse } from "@/lib/types";
 import { apiClient } from "@/lib/api";
 import { AppHeader } from "@/components/layout/AppHeader";
 import { VideoSidebar } from "@/components/sidebar/VideoSidebar";
 import { SearchSection } from "@/components/search/SearchSection";
+import { SearchWarningBanner } from "@/components/search/SearchWarningBanner";
 import { VideoPlayer } from "@/components/player/VideoPlayer";
 import { ResultsPanel } from "@/components/results/ResultsPanel";
 import { Dropzone } from "@/components/upload/Dropzone";
+import { DeleteVideoModal } from "@/components/library/DeleteVideoModal";
 import { DevPanel } from "@/components/dev/DevPanel";
 import { ShortcutModal } from "@/components/ui/ShortcutModal";
-import { momentIdentity } from "@/lib/ui";
-import { useLanguage } from "@/lib/language";
+import { momentIdentity, uniqueWarnings } from "@/lib/ui";
+import { useCaptionStatus, useVideoWorkspace } from "@/lib/useVideoWorkspace";
+
+const RECENT_QUERIES_KEY = "videomoment_recent_queries";
 
 export default function DashboardPage() {
-  const { language, t } = useLanguage();
-  const [videos, setVideos] = useState<VideoMetadata[]>([]);
-  const [selectedVideo, setSelectedVideo] = useState<VideoMetadata | null>(null);
-  const [keyframeRecords, setKeyframeRecords] = useState<VideoKeyframeItem[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchProfile, setSearchProfile] = useState<"fast" | "accurate">("fast");
   const [isSearching, setIsSearching] = useState(false);
   const [searchResult, setSearchResult] = useState<SearchResponse | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
+  const [recentQueries, setRecentQueries] = useState<string[]>([]);
   const [seekTime, setSeekTime] = useState<number | null>(null);
+  const [seekSeq, setSeekSeq] = useState(0);
   const [highlightInterval, setHighlightInterval] = useState<[number, number] | null>(null);
   const [activeMoment, setActiveMoment] = useState<MomentItem | null>(null);
   const [activeMomentKey, setActiveMomentKey] = useState<string | null>(null);
 
   // Modals & Panels
-  const [showUploadModal, setShowUploadModal] = useState(false);
   const [showDevPanel, setShowDevPanel] = useState(false);
   const [showShortcutModal, setShowShortcutModal] = useState(false);
-  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
-  const [videoToDelete, setVideoToDelete] = useState<VideoMetadata | null>(null);
-  const [isDeleting, setIsDeleting] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   // Player enhancements
   const [isCinemaMode, setIsCinemaMode] = useState(false);
@@ -48,34 +45,61 @@ export default function DashboardPage() {
   const searchRequestIdRef = useRef(0);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Load videos on mount
-  const fetchVideos = async () => {
-    try {
-      const data = await apiClient.getVideos();
-      setVideos(data);
-      if (data.length > 0 && !selectedVideo) {
-        setSelectedVideo(data[0]);
-      }
-    } catch (e) {
-      console.error("Failed to load videos:", e);
-    }
+  const clearSearchState = () => {
+    searchAbortRef.current?.abort();
+    searchRequestIdRef.current += 1;
+    setSearchResult(null);
+    setSearchError(null);
+    setHighlightInterval(null);
+    setActiveMoment(null);
+    setActiveMomentKey(null);
+    setSeekTime(null);
+    setIsBoundaryAdjusted(false);
+    setIsContextExpanded(false);
   };
 
+  const workspace = useVideoWorkspace({
+    onVideoChanged: () => {
+      clearSearchState();
+    },
+  });
+
+  const {
+    captionStatus,
+    isRunning: isCaptionRunning,
+    isSubmitting: isCaptionSubmitting,
+    isCancelling: isCaptionCancelling,
+    triggerRebuild,
+    triggerCancel,
+    pokePolling,
+  } = useCaptionStatus(workspace.selectedVideo?.id);
+
+  // Load real recent queries once on mount
   useEffect(() => {
-    fetchVideos();
+    try {
+      const saved = JSON.parse(localStorage.getItem(RECENT_QUERIES_KEY) || "[]");
+      if (Array.isArray(saved)) {
+        setRecentQueries(saved.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 8));
+      }
+    } catch {}
   }, []);
 
-  // Fetch keyframe records when selected video changes
-  useEffect(() => {
-    if (selectedVideo?.id) {
-      apiClient
-        .getVideoKeyframes(selectedVideo.id)
-        .then((kfs) => setKeyframeRecords(kfs))
-        .catch(() => setKeyframeRecords([]));
-    } else {
-      setKeyframeRecords([]);
-    }
-  }, [selectedVideo]);
+  const persistRecentQuery = (q: string) => {
+    const clean = q.trim();
+    if (!clean) return;
+    setRecentQueries((prev) => {
+      const next = [clean, ...prev.filter((item) => item !== clean)].slice(0, 8);
+      try {
+        localStorage.setItem(RECENT_QUERIES_KEY, JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
+
+  const triggerSeek = (t: number) => {
+    setSeekTime(t);
+    setSeekSeq((n) => n + 1);
+  };
 
   // Global Keyboard Shortcuts
   useEffect(() => {
@@ -98,10 +122,10 @@ export default function DashboardPage() {
           setShowShortcutModal((prev) => !prev);
         } else if (e.key === "[" && activeMoment) {
           e.preventDefault();
-          setSeekTime(activeMoment.t_start);
+          triggerSeek(activeMoment.t_start);
         } else if (e.key === "]" && activeMoment) {
           e.preventDefault();
-          setSeekTime(activeMoment.t_end);
+          triggerSeek(activeMoment.t_end);
         }
       }
     };
@@ -118,11 +142,12 @@ export default function DashboardPage() {
       setSearchQuery(queryToSearch);
     }
 
-    if (!selectedVideo?.id) {
+    if (!workspace.selectedVideo?.id) {
       setSearchError("กรุณาเลือกวิดีโอก่อนค้นหา");
       return;
     }
 
+    persistRecentQuery(q);
     searchAbortRef.current?.abort();
     const requestId = ++searchRequestIdRef.current;
     const controller = new AbortController();
@@ -138,7 +163,7 @@ export default function DashboardPage() {
     setIsContextExpanded(false);
 
     try {
-      const res = await apiClient.searchMoments(q, selectedVideo.id, 5, searchProfile, controller.signal);
+      const res = await apiClient.searchMoments(q, workspace.selectedVideo.id, 5, searchProfile, controller.signal);
       if (requestId !== searchRequestIdRef.current) return;
       setSearchResult(res);
 
@@ -146,7 +171,7 @@ export default function DashboardPage() {
         const first = res.moments[0];
         setActiveMoment(first);
         setActiveMomentKey(momentIdentity(first));
-        setSeekTime(first.t_start);
+        triggerSeek(first.t_start);
         setHighlightInterval([first.t_start, first.t_end]);
       }
     } catch (err: any) {
@@ -163,7 +188,7 @@ export default function DashboardPage() {
   const handleSelectMoment = (m: MomentItem) => {
     setActiveMoment(m);
     setActiveMomentKey(momentIdentity(m));
-    setSeekTime(m.t_start);
+    triggerSeek(m.t_start);
     setHighlightInterval([m.t_start, m.t_end]);
     setIsContextExpanded(false);
     setIsBoundaryAdjusted(false);
@@ -173,8 +198,8 @@ export default function DashboardPage() {
     setActiveMoment(m);
     setActiveMomentKey(momentIdentity(m));
     const start = m.context_t_start ?? Math.max(0, m.t_start - 2);
-    const end = m.context_t_end ?? Math.min(selectedVideo?.duration_sec || m.t_end + 2, m.t_end + 2);
-    setSeekTime(start);
+    const end = m.context_t_end ?? Math.min(workspace.selectedVideo?.duration_sec || m.t_end + 2, m.t_end + 2);
+    triggerSeek(start);
     setHighlightInterval([start, end]);
     setIsContextExpanded(true);
     setIsBoundaryAdjusted(false);
@@ -200,50 +225,14 @@ export default function DashboardPage() {
     setActiveMomentKey(null);
     setIsContextExpanded(false);
     setIsBoundaryAdjusted(false);
-    setSeekTime(time);
-    setHighlightInterval([time, Math.min(selectedVideo?.duration_sec || time + 4, time + 4.0)]);
+    triggerSeek(time);
+    setHighlightInterval([time, Math.min(workspace.selectedVideo?.duration_sec || time + 4, time + 4.0)]);
   };
 
-  const handleRequestDelete = (video: VideoMetadata) => {
-    setVideoToDelete(video);
-    setShowDeleteConfirm(true);
-  };
-
-  const handleDeleteVideo = async () => {
-    const target = videoToDelete || selectedVideo;
-    if (!target) return;
-
-    setIsDeleting(true);
-    setDeleteError(null);
-    try {
-      await apiClient.deleteVideo(target.id);
-      setShowDeleteConfirm(false);
-      setVideoToDelete(null);
-
-      if (selectedVideo?.id === target.id) {
-        setSearchResult(null);
-        setHighlightInterval(null);
-        setActiveMoment(null);
-        setActiveMomentKey(null);
-        setSeekTime(null);
-      }
-
-      const remainingVideos = await apiClient.getVideos();
-      setVideos(remainingVideos);
-      if (remainingVideos.length > 0) {
-        if (selectedVideo?.id === target.id) {
-          setSelectedVideo(remainingVideos[0]);
-        }
-      } else {
-        setSelectedVideo(null);
-      }
-    } catch (err: any) {
-      console.error("Delete video failed:", err);
-      setDeleteError(err?.response?.data?.detail || "ลบวิดีโอไม่สำเร็จ กรุณาลองใหม่อีกครั้ง");
-    } finally {
-      setIsDeleting(false);
-    }
-  };
+  const mappedWarnings = useMemo(
+    () => uniqueWarnings(searchResult?.warnings || []),
+    [searchResult?.warnings]
+  );
 
   return (
     <div className="min-h-screen bg-[var(--bg)] flex flex-col font-sans transition-colors duration-200">
@@ -253,29 +242,19 @@ export default function DashboardPage() {
         onToggleCinemaMode={() => setIsCinemaMode((prev) => !prev)}
         onOpenHotkeys={() => setShowShortcutModal(true)}
         onOpenSettings={() => setShowDevPanel(true)}
+        activeVideoId={workspace.selectedVideo?.id}
       />
 
       {/* 2. Main 3-Column Responsive Layout */}
       <main className="flex-1 w-full max-w-[1680px] mx-auto p-3 sm:p-4 md:p-5 flex flex-col lg:flex-row gap-4 items-start">
-        {/* Left Column: Video Library Sidebar (hidden in cinema mode on smaller screens or toggleable) */}
+        {/* Left Column: Video Library Sidebar */}
         {!isCinemaMode && (
           <VideoSidebar
-            videos={videos}
-            selectedVideo={selectedVideo}
-            onSelectVideo={(vid) => {
-              searchAbortRef.current?.abort();
-              searchRequestIdRef.current += 1;
-              setSelectedVideo(vid);
-              setSearchResult(null);
-              setSearchError(null);
-              setHighlightInterval(null);
-              setActiveMoment(null);
-              setActiveMomentKey(null);
-              setIsBoundaryAdjusted(false);
-              setIsContextExpanded(false);
-            }}
-            onOpenUpload={() => setShowUploadModal(true)}
-            onRequestDelete={handleRequestDelete}
+            videos={workspace.videos}
+            selectedVideo={workspace.selectedVideo}
+            onSelectVideo={(vid) => workspace.selectVideo(vid)}
+            onOpenUpload={() => workspace.setShowUploadModal(true)}
+            onRequestDelete={workspace.handleRequestDelete}
           />
         )}
 
@@ -289,27 +268,42 @@ export default function DashboardPage() {
             isSearching={isSearching}
             searchProfile={searchProfile}
             onSearchProfileChange={setSearchProfile}
-            videoId={selectedVideo?.id}
+            videoId={workspace.selectedVideo?.id}
             searchInputRef={searchInputRef}
+            recentQueries={recentQueries}
+            captionStatus={captionStatus}
+            isCaptionRunning={isCaptionRunning}
+            isCaptionSubmitting={isCaptionSubmitting}
+            isCaptionCancelling={isCaptionCancelling}
+            onRebuildCaptions={(density, force) => void triggerRebuild(density, force)}
+            onCancelCaptions={() => void triggerCancel()}
           />
 
           {searchError && (
-            <div className="text-xs text-amber-600 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-700/40 rounded-xl px-4 py-3">
+            <div className="text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-700/40 rounded-xl px-4 py-3">
               {searchError}
             </div>
           )}
 
+          {mappedWarnings.length > 0 && (
+            <SearchWarningBanner
+              warnings={mappedWarnings}
+              onReindex={() => workspace.setShowUploadModal(true)}
+            />
+          )}
+
           {/* Video Studio Player */}
-          {selectedVideo ? (
+          {workspace.selectedVideo ? (
             <VideoPlayer
-              streamUrl={apiClient.getVideoStreamUrl(selectedVideo.id)}
-              duration={selectedVideo.duration_sec}
+              streamUrl={apiClient.getVideoStreamUrl(workspace.selectedVideo.id)}
+              duration={workspace.selectedVideo.duration_sec}
               seekTime={seekTime}
+              seekSeq={seekSeq}
               highlightInterval={highlightInterval}
               heatmapData={searchResult?.timeline_heatmap || []}
               moments={searchResult?.moments || []}
-              keyframeRecords={keyframeRecords}
-              fps={selectedVideo.fps || 25}
+              keyframeRecords={workspace.keyframeRecords}
+              fps={workspace.selectedVideo.fps || 25}
               isCinemaMode={isCinemaMode}
               onToggleCinemaMode={() => setIsCinemaMode(!isCinemaMode)}
               onBoundaryChange={handleBoundaryChange}
@@ -317,7 +311,7 @@ export default function DashboardPage() {
               contextExpanded={isContextExpanded}
               onResetBoundary={handleResetBoundary}
               groundingEvidence={activeMoment?.grounding_evidence || []}
-              videoMetadata={selectedVideo}
+              videoMetadata={workspace.selectedVideo}
               activeMoment={activeMoment}
               searchQuery={searchQuery}
             />
@@ -325,41 +319,40 @@ export default function DashboardPage() {
             <div className="aspect-video app-panel rounded-2xl flex items-center justify-center text-[var(--muted)] border border-[var(--line)]">
               <div className="text-center space-y-2 p-6">
                 <p className="text-sm font-semibold text-[var(--text)]">ยังไม่ได้เลือกวิดีโอ</p>
-                <p className="text-xs">เลือกวิดีโอจากคลังทางซ้าย หรือคลิก "+ นำเข้าวิดีโอ" เพื่อเริ่มต้น</p>
+                <p className="text-xs">เลือกวิดีโอจากคลังทางซ้าย หรือคลิก &quot;+ นำเข้าวิดีโอ&quot; เพื่อเริ่มต้น</p>
               </div>
             </div>
           )}
         </div>
 
-        {/* Right Column: Results Panel (Moments Cards & Video-RAG AI) */}
+        {/* Right Column: Results Panel (Moments Cards, Scene Captions & Video-RAG AI) */}
         {!isCinemaMode && (
           <ResultsPanel
             moments={searchResult?.moments || []}
-            selectedVideo={selectedVideo}
+            selectedVideo={workspace.selectedVideo}
             searchQuery={searchQuery}
+            hasSearched={searchResult !== null}
             activeMoment={activeMoment}
             onSelectMoment={handleSelectMoment}
             onExpandContext={handleExpandContext}
             onSeekToTimestamp={handleSeekFromQA}
             onSearchWithQuery={(q) => {
               setSearchQuery(q);
-              handleSearch(q);
+              void handleSearch(q);
             }}
           />
         )}
       </main>
 
       {/* Video Upload Modal */}
-      {showUploadModal && (
+      {workspace.showUploadModal && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="app-panel border border-[var(--line)] rounded-2xl max-w-2xl w-full p-6 shadow-2xl space-y-4 animate-in fade-in zoom-in-95 duration-200">
             <div className="flex items-center justify-between pb-2 border-b border-[var(--line)]">
-              <h3 className="text-base font-bold text-[var(--text)]">
-                นำเข้าวิดีโอเข้าสู่คลัง
-              </h3>
+              <h3 className="text-base font-bold text-[var(--text)]">นำเข้าวิดีโอเข้าสู่คลัง</h3>
               <button
                 type="button"
-                onClick={() => setShowUploadModal(false)}
+                onClick={() => workspace.setShowUploadModal(false)}
                 className="p-1.5 rounded-lg text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--line)]/50 transition-colors"
               >
                 <X className="w-5 h-5" />
@@ -368,78 +361,23 @@ export default function DashboardPage() {
 
             <Dropzone
               onUploadSuccess={(vid) => {
-                fetchVideos();
-                setShowUploadModal(false);
+                void workspace.handleUploadSuccess(vid);
+                pokePolling(12000);
               }}
             />
           </div>
         </div>
       )}
 
-      {/* Delete Confirmation Modal */}
-      {showDeleteConfirm && (videoToDelete || selectedVideo) && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="app-panel border border-red-500/30 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4 animate-in fade-in zoom-in-95 duration-200">
-            <div className="flex items-center gap-3 text-red-500">
-              <div className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/20">
-                <AlertTriangle className="w-6 h-6 text-red-500" />
-              </div>
-              <div>
-                <h3 className="text-base font-bold text-[var(--text)]">
-                  {t("modal.deleteTitle")}
-                </h3>
-                <p className="text-xs text-[var(--muted)]">{t("modal.deleteDesc")}</p>
-              </div>
-            </div>
-
-            <p className="text-sm text-[var(--text)]">
-              {t("modal.deleteConfirm")}{" "}
-              <span className="font-semibold text-[var(--accent)]">
-                "{(videoToDelete || selectedVideo)?.filename}"
-              </span>
-              ?
-            </p>
-
-            <p className="text-xs text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 p-3 rounded-xl border border-red-200 dark:border-red-900/50 leading-relaxed">
-              {t("modal.deleteWarning")}
-            </p>
-
-            {deleteError && (
-              <p className="text-xs text-red-500 font-medium">{deleteError}</p>
-            )}
-
-            <div className="flex items-center justify-end gap-3 pt-2">
-              <button
-                type="button"
-                disabled={isDeleting}
-                onClick={() => {
-                  setShowDeleteConfirm(false);
-                  setVideoToDelete(null);
-                  setDeleteError(null);
-                }}
-                className="px-4 py-2 rounded-xl bg-[var(--panel)] hover:bg-[var(--line)]/50 text-[var(--text)] text-xs font-semibold border border-[var(--line)] transition-colors cursor-pointer"
-              >
-                {t("modal.cancel")}
-              </button>
-              <button
-                type="button"
-                disabled={isDeleting}
-                onClick={handleDeleteVideo}
-                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-semibold shadow-sm transition-colors flex items-center gap-2 disabled:opacity-50 cursor-pointer"
-              >
-                {isDeleting ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" /> {t("modal.deleting")}
-                  </>
-                ) : (
-                  <>
-                    <Trash2 className="w-4 h-4" /> {t("modal.delete")}
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-        </div>
+      {/* Shared Delete Confirmation Modal */}
+      {workspace.showDeleteConfirm && (
+        <DeleteVideoModal
+          video={workspace.videoToDelete || workspace.selectedVideo}
+          isDeleting={workspace.isDeleting}
+          deleteError={workspace.deleteError}
+          onCancel={workspace.handleCancelDelete}
+          onConfirm={() => void workspace.handleConfirmDelete()}
+        />
       )}
 
       {/* Developer & System Telemetry Panel Modal */}

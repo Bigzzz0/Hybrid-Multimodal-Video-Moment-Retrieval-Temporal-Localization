@@ -11,11 +11,19 @@ export const SearchEmptyState: React.FC<{ state: "initial" | "no_match" | "reind
     : { Icon: SearchX, title: "ไม่พบช่วงเวลาที่ตรงกัน", body: "ลองใช้คำกว้างขึ้น หรือตรวจสอบคำค้นและวิดีโอที่เลือก" };
   const Icon = copy.Icon;
   return (
-    <div className="glass-panel rounded-2xl border border-surfaceBorder/80 p-8 text-center text-gray-400">
-      <Icon className="mx-auto mb-2 h-8 w-8 text-cyan-400 opacity-70" aria-hidden="true" />
-      <p className="font-semibold text-gray-200">{copy.title}</p>
-      <p className="mt-1 text-xs text-gray-500">{copy.body}</p>
-      {state === "reindex" && onReindex && <button type="button" onClick={onReindex} className="mt-4 min-h-9 rounded-lg border border-cyan-600/60 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-900/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400">เปิด uploader</button>}
+    <div className="app-panel rounded-2xl border border-[var(--line)] p-6 text-center text-[var(--muted)]">
+      <Icon className="mx-auto mb-2 h-8 w-8 text-[var(--accent)] opacity-75" aria-hidden="true" />
+      <p className="text-sm font-semibold text-[var(--text)]">{copy.title}</p>
+      <p className="mt-1 text-xs text-[var(--text-muted)]">{copy.body}</p>
+      {state === "reindex" && onReindex && (
+        <button
+          type="button"
+          onClick={onReindex}
+          className="mt-4 min-h-9 rounded-lg border border-[var(--accent)]/60 px-3 py-1.5 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent-subtle)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+        >
+          เปิด uploader
+        </button>
+      )}
     </div>
   );
 };

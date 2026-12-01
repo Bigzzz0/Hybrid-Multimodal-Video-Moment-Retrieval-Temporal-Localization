@@ -11,6 +11,7 @@ interface AppHeaderProps {
   onToggleCinemaMode: () => void;
   onOpenHotkeys: () => void;
   onOpenSettings: () => void;
+  activeVideoId?: string | null;
 }
 
 export const AppHeader: React.FC<AppHeaderProps> = ({
@@ -18,10 +19,12 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
   onToggleCinemaMode,
   onOpenHotkeys,
   onOpenSettings,
+  activeVideoId,
 }) => {
   const pathname = usePathname() || "/";
   const [isDark, setIsDark] = useState<boolean>(true);
   const { language, setLanguage, t } = useLanguage();
+  const querySuffix = activeVideoId ? `?videoId=${encodeURIComponent(activeVideoId)}` : "";
 
   useEffect(() => {
     try {
@@ -62,7 +65,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
         {/* Navigation Tabs (Moment Search vs Anomaly Screening) */}
         <div className="flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-1">
           <Link
-            href="/"
+            href={`/${querySuffix}`}
             className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all ${
               pathname === "/"
                 ? "bg-[var(--panel)] text-[var(--accent)] shadow-sm font-semibold"
@@ -73,7 +76,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
             <span>{language === "th" ? "ค้นหาโมเมนต์" : "Moment Search"}</span>
           </Link>
           <Link
-            href="/events"
+            href={`/events${querySuffix}`}
             className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all ${
               pathname.startsWith("/events")
                 ? "bg-[var(--panel)] text-[var(--accent)] shadow-sm font-semibold"
@@ -81,7 +84,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
             }`}
           >
             <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
-            <span>{language === "th" ? "ตรวจสิ่งไม่ปกติ" : "Anomaly Screening"}</span>
+            <span>{language === "th" ? "ตรวจจับสิ่งผิดปกติ" : "Anomaly Screening"}</span>
           </Link>
         </div>
 

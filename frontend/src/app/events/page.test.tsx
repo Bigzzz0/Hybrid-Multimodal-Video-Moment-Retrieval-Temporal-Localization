@@ -1,39 +1,165 @@
-import { afterEach, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, cleanup } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import EventsPage from "./page";
 import { LanguageProvider } from "@/lib/language";
 
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+const mocks = vi.hoisted(() => ({
+  getVideos: vi.fn(),
+  getVideoKeyframes: vi.fn(),
+  getCaptionStatus: vi.fn(),
+  getTriageAlerts: vi.fn(),
+  rebuildCaptions: vi.fn(),
+  cancelCaptions: vi.fn(),
+  deleteVideo: vi.fn(),
+  exportClip: vi.fn(),
+}));
 
-it("updates the selected evidence when a pending verification completes", async () => {
-  let event = { id: "e", label: "ล้ม", kind: "falling", t_start: 0, t_end: 6,
-    context_t_start: 0, context_t_end: 11, model_status: "pending", review: "pending",
-    caption_full: "", evidence: [], audio_status: "no_audio", threshold_status: "experimental",
-    preview_frame_path: "/preview", refinement_status: "bounded_window", verification: {} };
-  vi.stubGlobal("fetch", vi.fn(async (url: string) => ({ ok: true, json: async () => {
-    if (url.endsWith("/videos")) return [{ id: "v", name: "Test video", duration: 20,
-      has_audio: false, caption_count: 0, index_status: "ready", completed_windows: 7, total_windows: 7 }];
-    if (url.endsWith("/jobs")) return [];
-    if (url.endsWith("/health")) return {};
-    return [event];
-  }})));
+vi.mock("next/navigation", () => ({
+  usePathname: () => "/events",
+}));
+
+vi.mock("@/lib/api", () => ({
+  apiClient: {
+    getVideos: mocks.getVideos,
+    getVideoKeyframes: mocks.getVideoKeyframes,
+    getCaptionStatus: mocks.getCaptionStatus,
+    getTriageAlerts: mocks.getTriageAlerts,
+    rebuildCaptions: mocks.rebuildCaptions,
+    cancelCaptions: mocks.cancelCaptions,
+    deleteVideo: mocks.deleteVideo,
+    exportClip: mocks.exportClip,
+    getVideoStreamUrl: (id: string) => `/api/v1/videos/${id}/stream`,
+    getDownloadUrl: (u: string) => u,
+    getFramePreviewUrl: (p: string) => `/api/v1/videos/frame-preview?path=${encodeURIComponent(p)}`,
+  },
+}));
+
+beforeEach(() => {
+  window.localStorage.clear();
+  vi.clearAllMocks();
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  mocks.getVideos.mockResolvedValue([
+    {
+      id: "vid_hallway_1",
+      filename: "hallway_cam.mp4",
+      filepath: "/tmp/hallway_cam.mp4",
+      duration_sec: 45,
+      fps: 25,
+      resolution: "1280x720",
+      total_frames: 1125,
+      ingestion_phase: "caption_ready",
+      created_at: "2026-12-01T00:00:00",
+    },
+  ]);
+  mocks.getVideoKeyframes.mockResolvedValue([
+    { timestamp: 11.5, frame_path: "/tmp/f1.jpg", thumbnail_url: "/api/v1/videos/frame-preview?path=f1.jpg" },
+  ]);
+  mocks.getCaptionStatus.mockResolvedValue({
+    video_id: "vid_hallway_1",
+    status: "ready",
+    expected_count: 2,
+    completed_count: 2,
+    progress_percent: 100,
+    active_backend: "qwen3_vl_8b_q4km",
+    active_model_id: "Qwen3-VL-8B",
+    fallback_backend: "",
+    artifact_version: "v1",
+    worker: { status: "healthy" },
+    warnings: [],
+  });
+  mocks.getTriageAlerts.mockResolvedValue({
+    video_id: "vid_hallway_1",
+    risk_threshold: 0.38,
+    total_scenes_triaged: 2,
+    high_risk_count: 1,
+    alerts: [
+      {
+        scene_id: "sc_confirmed",
+        t_start: 0,
+        t_end: 25,
+        d1_risk_score: 0.72,
+        fused_risk_score: 0.86,
+        person_prob: 0.95,
+        vehicle_prob: 0.01,
+        behavior_label: "bending_picking_up",
+        primary_color: "dark",
+        caption_priority: "high_risk",
+        action_tags: ["bending_picking_up", "peering_or_tampering"],
+        flags: { peering_or_tampering: 0.78, object_drop_or_theft: 0.22, evasive_behavior: 0.1 },
+        kinematics: {
+          events: [
+            {
+              tag: "bending_picking_up",
+              t_start: 10,
+              t_end: 13,
+              peak_timestamp: 11.5,
+              confidence: 0.85,
+              track_id: 7,
+              metrics: { min_rel_height: 0.58 },
+            },
+          ],
+        },
+        vlm_status: "confirmed",
+        vlm_confirmed: true,
+        vlm_reason: "Person crouched near locker and tried handle.",
+        caption_summary: "Person crouches near hallway locker.",
+      },
+      {
+        scene_id: "sc_refuted",
+        t_start: 25,
+        t_end: 45,
+        d1_risk_score: 0.52,
+        fused_risk_score: 0.18,
+        person_prob: 0.9,
+        vehicle_prob: 0.01,
+        behavior_label: "loitering_pacing",
+        primary_color: "blue",
+        caption_priority: "routine",
+        action_tags: ["loitering_pacing"],
+        flags: {},
+        kinematics: {},
+        vlm_status: "refuted",
+        vlm_confirmed: false,
+        vlm_reason: "Two students chatting normally.",
+        caption_summary: "Routine hallway conversation.",
+      },
+    ],
+  });
+  mocks.rebuildCaptions.mockResolvedValue({ status: "started" });
+});
+
+afterEach(() => {
+  cleanup();
+});
+
+it("loads unified videos, hides refuted alerts by default, shows evidence, saves local review, and triggers scan", async () => {
   render(
     <LanguageProvider>
       <EventsPage />
     </LanguageProvider>
   );
-  fireEvent.click(await screen.findByRole("button", { name: /ล้ม pending/ }));
-  expect(screen.getByText("ยังไม่มีข้อสรุปจากภาพ")).toBeInTheDocument();
-  event = { ...event, model_status: "verified", verification: {
-    verdict: { event_present: false, reason: "No upright-to-ground transition" },
-    caption_status: "not_requested_negative",
-  }};
-  await waitFor(() => expect(screen.getByText("Qwen ไม่พบการกระทำจากภาพ")).toBeInTheDocument(), { timeout: 5000 });
-  expect(screen.getByText(/จึงไม่สร้าง Caption เพิ่ม/)).toBeInTheDocument();
-  expect(screen.queryByText("รอ Qwen ตรวจภาพ")).not.toBeInTheDocument();
-  // A model-negative unit stays accessible without filling the review queue.
-  expect(screen.queryByRole("button", { name: /ล้ม pending/ })).not.toBeInTheDocument();
-  fireEvent.change(screen.getByLabelText("กรองผลคัดกรอง"), { target: { value: "negative" } });
-  expect(screen.getByRole("button", { name: /ล้ม pending/ })).toBeInTheDocument();
-  expect(screen.getByText(/จำนวนนี้ไม่ใช่จำนวนเหตุจริง/)).toBeInTheDocument();
+
+  // Confirmed hallway alert appears with VLM reasoning (in sidebar card + evidence panel); refuted alert is hidden by default
+  const confirmedMatches = await screen.findAllByText("Person crouched near locker and tried handle.");
+  expect(confirmedMatches.length).toBeGreaterThanOrEqual(1);
+  expect(screen.queryByText("Two students chatting normally.")).not.toBeInTheDocument();
+
+  // Clicking the Show VLM Refuted toggle + turning off High Risk Only reveals refuted scenes
+  fireEvent.click(screen.getByRole("button", { name: /เฉพาะเสี่ยงสูง/ }));
+  fireEvent.click(screen.getByRole("button", { name: /แสดงเคสที่ VLM ปฏิเสธ/ }));
+  const refutedMatches = await screen.findAllByText("Two students chatting normally.");
+  expect(refutedMatches.length).toBeGreaterThanOrEqual(1);
+
+  // Save operator review locally in localStorage
+  fireEvent.click(screen.getByRole("button", { name: /ยืนยันเหตุผิดปกติ/ }));
+  await waitFor(() => {
+    const stored = JSON.parse(window.localStorage.getItem("vmr_alert_reviews_v1") || "{}");
+    expect(stored.vid_hallway_1?.sc_confirmed?.status).toBe("confirmed");
+  });
+
+  // Trigger anomaly scan calls rebuildCaptions
+  fireEvent.click(screen.getByRole("button", { name: /สแกนหาสิ่งผิดปกติ/ }));
+  await waitFor(() => {
+    expect(mocks.rebuildCaptions).toHaveBeenCalledWith("vid_hallway_1", 8, true);
+  });
 });

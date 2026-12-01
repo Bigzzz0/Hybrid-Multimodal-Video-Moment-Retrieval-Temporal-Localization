@@ -25,6 +25,7 @@ import {
 import { MomentItem, VideoMetadata, SceneCaptionItem } from "@/lib/types";
 import { apiClient } from "@/lib/api";
 import { VideoQAPanel } from "@/components/rag/VideoQAPanel";
+import { SearchEmptyState } from "@/components/search/SearchEmptyState";
 import { SceneCaptionsList } from "./SceneCaptionsList";
 import { useLanguage } from "@/lib/language";
 
@@ -32,6 +33,7 @@ interface ResultsPanelProps {
   moments: MomentItem[];
   selectedVideo: VideoMetadata | null;
   searchQuery: string;
+  hasSearched?: boolean;
   activeMoment: MomentItem | null;
   onSelectMoment: (moment: MomentItem) => void;
   onExpandContext?: (moment: MomentItem) => void;
@@ -47,15 +49,16 @@ interface SavedSearch {
 }
 
 const DEFAULT_SAVED_SEARCHES: SavedSearch[] = [
-  { id: "1", query: "คนปั่นจักรยาน", tag: "ถนน/ทางแยก", date: "26/10/2026" },
-  { id: "2", query: "รถจอดขวางทางเข้า", tag: "ประตู", date: "26/10/2026" },
-  { id: "3", query: "คนเข้า-ออก 22:00-06:00", tag: "ทุกวิดีโอ", date: "26/10/2026" },
+  { id: "1", query: "คนเดินวนน่าสงสัย", tag: "โถงทางเดิน", date: "วันนี้" },
+  { id: "2", query: "คนก้มเก็บของ", tag: "โถงทางเดิน", date: "วันนี้" },
+  { id: "3", query: "คนปั่นจักรยาน", tag: "ถนน/ทางแยก", date: "วันนี้" },
 ];
 
 export const ResultsPanel: React.FC<ResultsPanelProps> = ({
   moments,
   selectedVideo,
   searchQuery,
+  hasSearched = false,
   activeMoment,
   onSelectMoment,
   onExpandContext,
@@ -187,18 +190,10 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({
   };
 
   const formatSeconds = (sec: number) => {
-    const m = Math.floor(sec / 60);
-    const s = Math.floor(sec % 60);
+    const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
+    const m = Math.floor(safe / 60);
+    const s = Math.floor(safe % 60);
     return `${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}`;
-  };
-
-  // Convert video time to real camera clock (base: 14:31:00)
-  const getCameraTime = (elapsedSec: number) => {
-    const totalSec = 14 * 3600 + 31 * 60 + Math.floor(elapsedSec);
-    const h = Math.floor((totalSec / 3600) % 24);
-    const m = Math.floor((totalSec % 3600) / 60);
-    const s = Math.floor(totalSec % 60);
-    return `${h.toString().padStart(2, "0")}:${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}`;
   };
 
   const handleExportSingle = async (e: React.MouseEvent, m: MomentItem, idx: number) => {
@@ -323,11 +318,7 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({
           {/* Moment Cards List */}
           <div className="flex flex-col gap-2.5 max-h-[520px] overflow-y-auto pr-1">
             {moments.length === 0 ? (
-              <div className="app-panel p-6 rounded-2xl border border-[var(--line)] text-center text-xs text-[var(--muted)] space-y-2">
-                <Sparkles className="w-8 h-8 mx-auto text-[var(--muted)] opacity-60" />
-                <p className="font-semibold">{t("results.noMoments")}</p>
-                <p className="text-[11px]">{t("results.noMomentsPrompt")}</p>
-              </div>
+              <SearchEmptyState state={hasSearched ? "no_match" : "initial"} />
             ) : (
               moments.map((m, idx) => {
                 const isActive =
@@ -383,7 +374,7 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({
                         </div>
 
                         <div className="font-mono text-[10px] text-[var(--muted)]">
-                          {t("results.cameraTime")} {getCameraTime(m.t_start)}
+                          {language === "th" ? "ช่วงเวลา" : "Interval"}: {formatSeconds(m.t_start)} – {formatSeconds(m.t_end)} ({Math.max(0.1, m.t_end - m.t_start).toFixed(1)}s)
                         </div>
 
                         {/* Blue Match Progress Bar */}

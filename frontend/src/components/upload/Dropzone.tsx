@@ -28,10 +28,9 @@ interface PipelineStage {
 
 const PIPELINE_STAGES: PipelineStage[] = [
   { id: "decoding", name: "1. Hardware Video Decoding", desc: "Decord GPU NVDEC reading frames", icon: Film },
-  { id: "scene_detect", name: "2. Adaptive Scene Cuts", desc: "PySceneDetect boundary segmentation", icon: Layers },
-  { id: "keyframe_ssim", name: "3. Keyframe Sampling", desc: "SSIM structural difference filtering", icon: Film },
-  { id: "siglip2_embedding", name: "4. Temporal & Visual Embedding", desc: "SigLIP 2 NaFlex frame representations", icon: Cpu },
-  { id: "dense_visual_caption", name: "5. Background Visual Captions", desc: "CapRL 4B Q6 scene captions and verification", icon: Sparkles }
+  { id: "scene_detect", name: "2. YOLO26n 4 FPS Tracking & Kinematics", desc: "ByteTrack people/bags & motion events", icon: Layers },
+  { id: "keyframe_ssim", name: "3. Keyframe Sampling & Peaks", desc: "SSIM filtering preserving kinematic peaks", icon: Database },
+  { id: "siglip2_embedding", name: "4. SigLIP 2 Visual Index", desc: "768-dim visual embeddings committed to LanceDB", icon: Cpu },
 ];
 
 export const Dropzone: React.FC<DropzoneProps> = ({ onUploadSuccess }) => {
@@ -44,10 +43,12 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onUploadSuccess }) => {
   const [completedStages, setCompletedStages] = useState<string[]>([]);
   const [stageDetails, setStageDetails] = useState<Record<string, any>>({});
   const [error, setError] = useState<string | null>(null);
-  
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const pollingRef = useRef<NodeJS.Timeout | null>(null);
+  const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const completionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const completedRef = useRef(false);
 
   const cleanUpListeners = () => {
     if (pollingRef.current) {
@@ -58,6 +59,10 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onUploadSuccess }) => {
       wsRef.current.close();
       wsRef.current = null;
     }
+    if (completionTimerRef.current) {
+      clearTimeout(completionTimerRef.current);
+      completionTimerRef.current = null;
+    }
   };
 
   useEffect(() => {
@@ -66,6 +71,15 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onUploadSuccess }) => {
 
   const updateProgressState = (data: any, videoId: string) => {
     if (!data) return;
+
+    // 1. Check errors FIRST (upload.py sends progress=100 on error)
+    const isError = data.stage === "error" || data.phase === "error";
+    if (isError && !data.phase1_ready) {
+      cleanUpListeners();
+      setError(data.message || (language === "th" ? "ประมวลผลวิดีโอไม่สำเร็จ" : "Video ingestion failed."));
+      setIsUploading(false);
+      return;
+    }
 
     if (typeof data.progress === "number") {
       setProgress((prev) => Math.max(prev, data.progress));
@@ -79,7 +93,7 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onUploadSuccess }) => {
     if (data.stage) {
       const normalizedStage = data.stage;
       setCurrentStage(normalizedStage);
-      const stageOrder = ["decoding", "scene_detect", "keyframe_ssim", "siglip2_embedding", "lancedb_commit", "dense_visual_caption", "complete"];
+      const stageOrder = ["decoding", "scene_detect", "keyframe_ssim", "siglip2_embedding", "lancedb_commit", "complete"];
       const currentIdx = stageOrder.indexOf(normalizedStage);
       if (currentIdx > 0) {
         const done = stageOrder.slice(0, currentIdx);
@@ -87,21 +101,31 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onUploadSuccess }) => {
       }
     }
 
-    if (data.progress >= 100 || data.stage === "complete") {
+    const phase1Done =
+      data.phase1_ready === true ||
+      data.phase === "phase2" ||
+      data.phase === "phase3" ||
+      (data.phase === "phase1" && (data.stage === "complete" || data.progress >= 100)) ||
+      (!data.phase && (data.stage === "complete" || data.progress >= 100));
+
+    if (phase1Done && !completedRef.current) {
+      completedRef.current = true;
+      setProgress(100);
       setCompletedStages(PIPELINE_STAGES.map((s) => s.id));
       cleanUpListeners();
-      setTimeout(() => {
+      completionTimerRef.current = setTimeout(() => {
         setIsUploading(false);
         onUploadSuccess(videoId);
-      }, 1500);
+      }, 900);
     }
   };
 
   const handleFile = async (file: File) => {
     cleanUpListeners();
+    completedRef.current = false;
     setIsUploading(true);
     setProgress(10);
-    setStatusMessage("Uploading video file to server...");
+    setStatusMessage(language === "th" ? "กำลังอัปโหลดไฟล์วิดีโอไปยังเซิร์ฟเวอร์..." : "Uploading video file to server...");
     setCurrentStage("decoding");
     setCompletedStages([]);
     setStageDetails({});
@@ -189,7 +213,7 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onUploadSuccess }) => {
           <input
             ref={fileInputRef}
             type="file"
-            accept="video/mp4,video/mkv,video/mov,video/webm"
+            accept="video/*,.mp4,.mkv,.mov,.webm,.avi"
             className="hidden"
             onChange={(e) => {
               if (e.target.files && e.target.files[0]) {
@@ -354,12 +378,20 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onUploadSuccess }) => {
                 );
               })}
             </div>
+            <div className="flex items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-[11px] text-[var(--text-muted)]">
+              <Sparkles className="w-3.5 h-3.5 text-[var(--accent)] flex-shrink-0" />
+              <span>
+                {language === "th"
+                  ? "หลังขั้นที่ 4 เสร็จสามารถค้นหาได้ทันที โดยระบบตรวจจับสิ่งผิดปกติ (d1-3B + Qwen3-VL-8B) จะทำงานต่อเบื้องหลังอัตโนมัติ"
+                  : "Instant search activates after step 4 while background anomaly triage (d1-3B + Qwen3-VL-8B) runs automatically."}
+              </span>
+            </div>
           </div>
         </div>
       )}
 
       {error && (
-        <div className="flex items-center gap-2 p-3 bg-red-950/50 border border-red-800/60 rounded-xl text-xs text-red-300">
+        <div role="alert" className="flex items-center gap-2 p-3 bg-red-500/10 border border-red-500/30 rounded-xl text-xs text-red-600 dark:text-red-300">
           <AlertCircle className="w-4 h-4 flex-shrink-0" />
           <span>{error}</span>
         </div>

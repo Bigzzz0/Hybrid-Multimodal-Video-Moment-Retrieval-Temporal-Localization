@@ -18,7 +18,9 @@ function drawRoundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: n
 }
 
 interface TimelineHeatmapProps {
-  heatmapData: number[]; // 1 value per second [0.0 - 1.0]
+  heatmapData: number[]; // values [0.0 - 1.0]
+  heatmapLabel?: string;
+  heatmapTone?: "relevance" | "risk";
   motionData?: number[]; // pixel motion values
   duration: number;
   currentTime: number;
@@ -39,6 +41,8 @@ interface HoverState {
 
 export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
   heatmapData,
+  heatmapLabel,
+  heatmapTone = "relevance",
   motionData = [],
   duration,
   currentTime,
@@ -194,7 +198,11 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
       ctx.font = "10px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
       ctx.textAlign = "center";
       ctx.fillText(
-        language === "th"
+        heatmapTone === "risk"
+          ? language === "th"
+            ? "แถบเวลาวิดีโอ • กดสแกนสิ่งผิดปกติเพื่อแสดงกราฟความเสี่ยงตามเวลา"
+            : "Playback Timeline • Run anomaly scan to display risk heatmap"
+          : language === "th"
           ? "แถบเวลาเล่นวิดีโอ (คลิกเพื่อเลื่อนดูช่วงต่างๆ) • พิมพ์ค้นหาเพื่อแสดง Heatmap ความเกี่ยวข้อง"
           : "Playback Timeline (click to seek) • Search a query to display relevance heatmap",
         width / 2,
@@ -234,7 +242,11 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
 
       // 5. Draw Area Gradient with Cubic Bezier Spline
       const areaGradient = ctx.createLinearGradient(0, 0, 0, height);
-      if (isDarkMode) {
+      if (heatmapTone === "risk") {
+        areaGradient.addColorStop(0, isDarkMode ? "rgba(244, 63, 94, 0.45)" : "rgba(225, 29, 72, 0.35)");
+        areaGradient.addColorStop(0.5, isDarkMode ? "rgba(245, 158, 11, 0.20)" : "rgba(217, 119, 6, 0.16)");
+        areaGradient.addColorStop(1, "rgba(245, 158, 11, 0.01)");
+      } else if (isDarkMode) {
         areaGradient.addColorStop(0, "rgba(92, 169, 255, 0.40)");
         areaGradient.addColorStop(0.5, "rgba(92, 169, 255, 0.15)");
         areaGradient.addColorStop(1, "rgba(92, 169, 255, 0.01)");
@@ -275,9 +287,10 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
         const cpy2 = p1.y;
         ctx.bezierCurveTo(cpx1, cpy1, cpx2, cpy2, p1.x, p1.y);
       }
-      ctx.strokeStyle = splineColor;
+      const activeStrokeColor = heatmapTone === "risk" ? (isDarkMode ? "#fb7185" : "#e11d48") : splineColor;
+      ctx.strokeStyle = activeStrokeColor;
       ctx.lineWidth = 2.2;
-      ctx.shadowColor = splineColor;
+      ctx.shadowColor = activeStrokeColor;
       ctx.shadowBlur = isDarkMode ? 6 : 2;
       ctx.stroke();
       ctx.shadowBlur = 0; // reset glow
@@ -567,10 +580,12 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
       <div className="flex items-center justify-between text-xs font-medium px-1">
         <div className="flex items-center gap-2">
           <span className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse" />
+            <span className={`w-2 h-2 rounded-full animate-pulse ${heatmapTone === "risk" ? "bg-rose-500" : "bg-[var(--accent)]"}`} />
             <span className="text-[var(--text)] font-semibold text-xs">
               {heatmapData && heatmapData.length > 0
-                ? "Visual Relevance Heatmap"
+                ? heatmapLabel || (heatmapTone === "risk"
+                    ? (language === "th" ? "กราฟความเสี่ยงสิ่งผิดปกติ (Anomaly Risk Timeline)" : "Anomaly Risk Timeline")
+                    : "Visual Relevance Heatmap")
                 : (language === "th" ? "แถบเวลาเล่นวิดีโอ (Playback Timeline)" : "Playback Timeline")}
             </span>
           </span>

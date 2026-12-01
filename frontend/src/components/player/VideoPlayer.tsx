@@ -24,8 +24,11 @@ interface VideoPlayerProps {
   streamUrl: string;
   duration: number;
   seekTime?: number | null;
+  seekSeq?: number;
   highlightInterval?: [number, number] | null;
   heatmapData: number[];
+  heatmapLabel?: string;
+  heatmapTone?: "relevance" | "risk";
   moments?: MomentItem[];
   keyframeRecords?: VideoKeyframeItem[];
   fps?: number;
@@ -45,8 +48,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   streamUrl,
   duration,
   seekTime,
+  seekSeq = 0,
   highlightInterval,
   heatmapData,
+  heatmapLabel,
+  heatmapTone = "relevance",
   moments = [],
   keyframeRecords = [],
   fps = 25,
@@ -112,14 +118,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (!groundingArtifact || !maskEnabled) return;
   }, [groundingArtifact, maskEnabled]);
 
-  // Handle external seek requests
+  // Handle external seek requests (supports repeat-clicking same timestamp via seekSeq)
   useEffect(() => {
     if (seekTime !== null && seekTime !== undefined && videoRef.current) {
       videoRef.current.currentTime = seekTime;
-      videoRef.current.play().catch(() => {});
+      setCurrentTime(seekTime);
+      Promise.resolve(videoRef.current.play?.()).catch(() => {});
       setIsPlaying(true);
     }
-  }, [seekTime]);
+  }, [seekTime, seekSeq]);
 
   // Playback rate
   useEffect(() => {
@@ -173,17 +180,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   };
 
   const formatTime = (secs: number) => {
-    const m = Math.floor(secs / 60);
-    const s = Math.floor(secs % 60);
+    const safe = Math.max(0, Number.isFinite(secs) ? secs : 0);
+    const m = Math.floor(safe / 60);
+    const s = Math.floor(safe % 60);
     return `${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}`;
-  };
-
-  const getCameraTime = (elapsedSec: number) => {
-    const totalSec = 14 * 3600 + 31 * 60 + Math.floor(elapsedSec);
-    const h = Math.floor((totalSec / 3600) % 24);
-    const m = Math.floor((totalSec % 3600) / 60);
-    const s = Math.floor(totalSec % 60);
-    return `${h.toString().padStart(2, "0")}:${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}`;
   };
 
   const handleExportCurrentClip = async () => {
@@ -286,15 +286,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
         <canvas ref={canvasRef} className="absolute inset-0 w-full h-full pointer-events-none" aria-hidden="true" />
 
-        {/* OSD Top-Left: Camera ID / Preview Label */}
-        <div className="absolute top-3 left-3 flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-black/70 backdrop-blur-sm border border-white/10 text-white font-mono text-[11px]">
-          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-          <span>{t("player.camPreview")}</span>
+        {/* OSD Top-Left: Active Video Filename */}
+        <div className="absolute top-3 left-3 flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-black/70 backdrop-blur-sm border border-white/10 text-white font-mono text-[11px] max-w-[60%] truncate">
+          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 flex-shrink-0" />
+          <span className="truncate">{videoMetadata?.filename || "video.mp4"}</span>
         </div>
 
-        {/* OSD Top-Right: Camera Timestamp */}
+        {/* OSD Top-Right: Real Elapsed Video Timestamp */}
         <div className="absolute top-3 right-3 px-2.5 py-1 rounded-md bg-black/70 backdrop-blur-sm border border-white/10 text-white font-mono text-[11px]">
-          <span>26/10/2026 {getCameraTime(currentTime)}</span>
+          <span>
+            {formatTime(currentTime)} / {formatTime(duration)}
+          </span>
         </div>
 
         {/* SAM Mask Toggle Button */}
@@ -333,13 +335,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 ml-0.5 fill-current" />}
           </button>
 
-          {/* Time Display with Real Camera Time */}
+          {/* Real Elapsed Video Time */}
           <div className="flex items-center gap-2 font-mono text-xs text-[var(--text)] font-semibold">
             <span>
               {formatTime(currentTime)} / {formatTime(duration)}
-            </span>
-            <span className="text-[var(--muted)] font-normal text-[11px]">
-              {t("player.cameraTime")} {getCameraTime(currentTime)}
             </span>
           </div>
 
@@ -446,10 +445,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       </div>
 
-      {/* Visual Relevance Heatmap Timeline */}
+      {/* Relevance / Anomaly Risk Heatmap Timeline */}
       {showHeatmap && (
         <TimelineHeatmap
           heatmapData={heatmapData}
+          heatmapLabel={heatmapLabel}
+          heatmapTone={heatmapTone}
           duration={duration}
           currentTime={currentTime}
           highlightInterval={highlightInterval}

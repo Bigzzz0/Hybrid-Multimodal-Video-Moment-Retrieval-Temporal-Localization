@@ -127,7 +127,7 @@ export interface SearchResponse {
 
 export interface CaptionStatus {
   video_id: string;
-  status: "unavailable" | "pending" | "running" | "ready" | "error" | string;
+  status: "unavailable" | "pending" | "running" | "ready" | "error" | "interrupted" | "cancelled" | string;
   expected_count: number;
   completed_count: number;
   progress_percent?: number;
@@ -180,6 +180,7 @@ export interface ProgressStatus {
   message: string;
   stage: string;
   phase: string;
+  phase1_ready?: boolean;
   details?: Record<string, any>;
 }
 
@@ -241,5 +242,55 @@ export interface SceneCaptionItem {
     uncertainty?: any;
   };
   caption_status: "ready" | "pending";
+}
+
+export interface KinematicEventItem {
+  tag: string;
+  t_start: number;
+  t_end: number;
+  peak_timestamp: number;
+  confidence: number;
+  track_id: number;
+  metrics?: Record<string, number>;
+}
+
+export interface TriageAlertItem {
+  scene_id: string;
+  t_start: number;
+  t_end: number;
+  d1_risk_score: number;
+  fused_risk_score: number;
+  person_prob: number;
+  vehicle_prob: number;
+  behavior_label: string;
+  primary_color: string;
+  caption_priority: string;
+  action_tags: string[];
+  flags: Record<string, number>;
+  kinematics: {
+    events?: KinematicEventItem[];
+    peak_timestamps?: number[];
+    summary?: Record<string, number>;
+  };
+  vlm_status: "confirmed" | "refuted" | "unverified" | string;
+  vlm_confirmed: boolean;
+  vlm_reason: string;
+  caption_summary: string;
+}
+
+export interface TriageAlertsResponse {
+  video_id: string;
+  risk_threshold: number;
+  total_scenes_triaged: number;
+  high_risk_count: number;
+  alerts: TriageAlertItem[];
+}
+
+export type AlertReviewDecision = "pending" | "confirmed" | "dismissed";
+
+export interface AlertReviewEntry {
+  status: AlertReviewDecision;
+  note: string;
+  updatedAt: string;
 }
 
