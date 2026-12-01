@@ -39,3 +39,12 @@ re-read whole files.
 After big code changes, refresh the graph with `graft build` (deterministic,
 no API key, $0).
 <!-- graft:end -->
+
+## Automated Feature Development Flow (Elephant-Goldfish Workflow)
+
+When the user asks to add or change a feature (e.g. "อยากเพิ่ม...", "เอาไอเดียนี้ไปทำ", or similar):
+1. **Elephant Auto-Spec:** Analyze the codebase and write a comprehensive technical design spec to `docs/designs/<feature>.md`. Do NOT write implementation code yet.
+2. **Goldfish Parallel Review:** Automatically invoke isolated subagents (`egm-zoom-out`, `egm-design`, `egm-implementation-readiness`) using `invoke_subagent` to stress-test the spec against YAGNI, architecture bottlenecks, and clarity.
+3. **Refine & Executive Summary:** Update the spec with necessary fixes, then present a concise 1-page summary to the user (Goals, Key Architectural Decisions, Goldfish Fixes Applied) and ask for a simple confirmation ("ลุยเลย" / "ตกลง").
+4. **Implementation:** Once the user approves, implement the code cleanly, run tests, and verify no drift from the approved spec.
+

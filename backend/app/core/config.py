@@ -52,33 +52,65 @@ class Settings(BaseSettings):
     # contract here lets the database layer reject stale vectors early.
     SIGLIP2_MODEL_ID: str = os.environ.get("SIGLIP2_MODEL_ID", "google/siglip2-base-patch16-naflex")
     VISUAL_INDEX_VERSION: str = os.environ.get("VISUAL_INDEX_VERSION", "v2")
-    SIGLIP2_EMBEDDING_DIM: int = 768
+    SIGLIP2_EMBEDDING_DIM: int = int(
+        os.environ.get(
+            "SIGLIP2_EMBEDDING_DIM",
+            "1152" if "so400m" in os.environ.get("SIGLIP2_MODEL_ID", "").lower() else "768",
+        )
+    )
     SIGLIP2_EMBEDDING_VERSION: str = "siglip2-naflex-v2"
     # Compatibility names retained for old persisted rows/API clients. The
     # production runtime is CapRL Q6; no Qwen3-VL-2B model is loaded.
     QWEN_VL_MODEL_ID: str = os.environ.get("QWEN_VL_MODEL_ID", "internlm/CapRL-Qwen3VL-4B-GGUF")
     QWEN_VL_MODEL_REVISION: str = os.environ.get("QWEN_VL_MODEL_REVISION", "922d08bb6257875336aa138616c74902f736099c")
+    LFM_MODEL_ID: str = os.environ.get("LFM_MODEL_ID", "LiquidAI/LFM3-VL-2B")
+    LFM_MODEL_REVISION: str = os.environ.get("LFM_MODEL_REVISION", "main")
+    LFM_QUANTIZATION: str = os.environ.get("LFM_QUANTIZATION", "4bit_nf4")
     SAM_MODEL_ID: str = os.environ.get("SAM_MODEL_ID", "facebook/sam3.1")
     ENABLE_SAM_GROUNDING: bool = os.environ.get("ENABLE_SAM_GROUNDING", "false").lower() in {"1", "true", "yes"}
-    CAPTION_VERSION: str = os.environ.get("CAPTION_VERSION", "q6-scene-caption-v1")
-    CAPTION_PRIMARY_BACKEND: str = os.environ.get("CAPTION_PRIMARY_BACKEND", "caprl_qwen3vl_4b_q6")
-    CAPTION_FALLBACK_BACKEND: str = os.environ.get("CAPTION_FALLBACK_BACKEND", "")
-    VLM_VERIFIER_BACKEND: str = os.environ.get("VLM_VERIFIER_BACKEND", "caprl_qwen3vl_4b_q6")
-    CAPTION_ARTIFACT_VERSION: str = os.environ.get("CAPTION_ARTIFACT_VERSION", "q6-scene-caption-v1")
+    CAPTION_VERSION: str = os.environ.get("CAPTION_VERSION", "qwen3vl8b-scene-caption-v1")
+    CAPTION_PRIMARY_BACKEND: str = os.environ.get("CAPTION_PRIMARY_BACKEND", "qwen3_vl_8b_q4km")
+    CAPTION_FALLBACK_BACKEND: str = os.environ.get("CAPTION_FALLBACK_BACKEND", "caprl_qwen3vl_4b_q6")
+    VLM_VERIFIER_BACKEND: str = os.environ.get("VLM_VERIFIER_BACKEND", "qwen3_vl_8b_q4km")
+    CAPTION_ARTIFACT_VERSION: str = os.environ.get("CAPTION_ARTIFACT_VERSION", "qwen3vl8b-scene-caption-v1")
     CAPTION_PROMPT_VERSION: str = os.environ.get("CAPTION_PROMPT_VERSION", "pure-visual-caption-v1")
     CAPTION_MAX_FRAMES_PER_SCENE: int = int(os.environ.get("CAPTION_MAX_FRAMES_PER_SCENE", "4"))
     CAPTION_RETRY_FRAMES: int = int(os.environ.get("CAPTION_RETRY_FRAMES", "2"))
     # CapRL Q6 can be verbose on multi-frame scenes. Keep enough headroom for
     # a complete JSON object while the prompt below constrains each field.
     CAPTION_MAX_NEW_TOKENS: int = int(os.environ.get("CAPTION_MAX_NEW_TOKENS", "384"))
-    VLM_ARTIFACT_VERSION: str = os.environ.get("VLM_ARTIFACT_VERSION", os.environ.get("CAPTION_ARTIFACT_VERSION", "q6-scene-caption-v1"))
+    VLM_ARTIFACT_VERSION: str = os.environ.get("VLM_ARTIFACT_VERSION", os.environ.get("CAPTION_ARTIFACT_VERSION", "qwen3vl8b-scene-caption-v1"))
     VLM_CAPTION_MAX_NEW_TOKENS: int = int(os.environ.get("VLM_CAPTION_MAX_NEW_TOKENS", "256"))
     VLM_JSON_REPAIR_MAX_NEW_TOKENS: int = int(os.environ.get("VLM_JSON_REPAIR_MAX_NEW_TOKENS", "256"))
     LLAMA_CPP_PATH: str = os.environ.get("LLAMA_CPP_PATH", "")
     VLM_GGUF_DIR: str = os.environ.get("VLM_GGUF_DIR", "")
+    VLM_LLAMA_CTX_SIZE: int = int(os.environ.get("VLM_LLAMA_CTX_SIZE", "6144"))
+    LLAMA_SERVER_REQUEST_TIMEOUT_SEC: float = float(os.environ.get("LLAMA_SERVER_REQUEST_TIMEOUT_SEC", "120.0"))
     Q6_STARTUP_TIMEOUT_SEC: float = float(os.environ.get("Q6_STARTUP_TIMEOUT_SEC", "180"))
     VLM_VIDEO_USE_CONTAINER: bool = os.environ.get("VLM_VIDEO_USE_CONTAINER", "false").lower() in {"1", "true", "yes"}
     GROUNDING_VERSION: str = os.environ.get("GROUNDING_VERSION", "sam31-v1")
+
+    # Hybrid Cascade CCTV Pipeline (YOLO26n+ByteTrack -> SigLIP2 -> d1-3B -> Qwen3-VL-8B)
+    ENABLE_YOLO_TRACK_INGESTION: bool = os.environ.get("ENABLE_YOLO_TRACK_INGESTION", "true").lower() in {"1", "true", "yes"}
+    YOLO_MODEL_PATH: str = os.environ.get("YOLO_MODEL_PATH", str(BASE_DIR / "models" / "yolo26n.pt"))
+    YOLO_STRIDE_SEC: float = float(os.environ.get("YOLO_STRIDE_SEC", "0.25"))
+    YOLO_CHUNK_SEC: float = float(os.environ.get("YOLO_CHUNK_SEC", "60.0"))
+    YOLO_HEARTBEAT_SEC: float = float(os.environ.get("YOLO_HEARTBEAT_SEC", "4.0"))
+    YOLO_CONF_THRESHOLD: float = float(os.environ.get("YOLO_CONF_THRESHOLD", "0.25"))
+    YOLO_TRACK_CLASSES: str = os.environ.get("YOLO_TRACK_CLASSES", "0,24,26,28,1,2,3,5,7")
+    ENABLE_D1_TRIAGE: bool = os.environ.get("ENABLE_D1_TRIAGE", "true").lower() in {"1", "true", "yes"}
+    D1_MODEL_ID: str = os.environ.get("D1_MODEL_ID", "LiquidAI/d1-3B")
+    D1_RISK_THRESHOLD: float = float(os.environ.get("D1_RISK_THRESHOLD", "0.38"))
+    D1_SELECTIVE_CAPTION_ONLY: bool = os.environ.get("D1_SELECTIVE_CAPTION_ONLY", "true").lower() in {"1", "true", "yes"}
+    D1_TRIAGE_BATCH_SIZE: int = int(os.environ.get("D1_TRIAGE_BATCH_SIZE", "2"))
+
+    def yolo_track_class_ids(self) -> list[int]:
+        ids = []
+        for token in str(self.YOLO_TRACK_CLASSES or "").split(","):
+            token = token.strip()
+            if token.isdigit():
+                ids.append(int(token))
+        return ids or [0, 24, 26, 28, 1, 2, 3, 5, 7]
 
     # Optional local inference worker.  Keeping this opt-in preserves the
     # existing single-process development path while the worker environment
@@ -122,7 +154,9 @@ class Settings(BaseSettings):
     DEFAULT_RRF_K: int = 60
     DEFAULT_WEIGHT_VISUAL: float = 0.80
     DEFAULT_WEIGHT_CAPTION: float = 0.20
-    TEMPORAL_GAUSSIAN_SIGMA: float = 1.5  # display smoothing only
+    TEMPORAL_GAUSSIAN_SIGMA: float = float(os.environ.get("TEMPORAL_GAUSSIAN_SIGMA", "0.35"))
+    BOUNDARY_Z_THRESHOLD: float = float(os.environ.get("BOUNDARY_Z_THRESHOLD", "0.30"))
+    BOUNDARY_MIN_PEAK_DROP: float = float(os.environ.get("BOUNDARY_MIN_PEAK_DROP", "0.008"))
     ENABLE_TTA_ENSEMBLE: bool = True
     DEFAULT_SEARCH_PROFILE: str = os.environ.get("SEARCH_PROFILE", "fast")
     VLM_RERANK_MAX_SECONDS: float = float(os.environ.get("VLM_RERANK_MAX_SECONDS", os.environ.get("ACCURATE_MAX_SECONDS", "60")))

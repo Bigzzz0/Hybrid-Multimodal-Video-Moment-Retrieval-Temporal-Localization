@@ -58,31 +58,51 @@ def preload_all_models():
     except Exception as e:
         logger.error(f"[ERROR] Failed to load SigLIP 2: {e}")
 
-    # 2. VLM Captioner & Verifier (CapRL-Qwen3VL-4B Q6 via llama.cpp or legacy Qwen3-VL-2B)
-    backend_name = settings.CAPTION_PRIMARY_BACKEND
-    if backend_name == "caprl_qwen3vl_4b_q6":
-        logger.info("2/2 [Dense Action Captioning] Verifying CapRL-Qwen3VL-4B Q6 (GGUF + llama.cpp)...")
+    # 2. Cascade Stage 1 & 2 local cache checks (YOLO26n + LiquidAI d1-3B)
+    if getattr(settings, "ENABLE_YOLO_TRACK_INGESTION", True):
+        yolo_path = Path(settings.YOLO_MODEL_PATH)
+        if yolo_path.exists():
+            logger.info(f"[OK] YOLO tracker weights ready at {yolo_path} ({yolo_path.stat().st_size / (1024**2):.1f} MB).")
+        else:
+            logger.warning(f"[WARN] YOLO tracker weights missing at: {yolo_path}")
+    if getattr(settings, "ENABLE_D1_TRIAGE", True):
         try:
-            from app.inference.vlm_registry import get_variant
-            variant = get_variant(backend_name)
-            model_path = Path(settings.VLM_GGUF_DIR) / variant.model_file
-            mmproj_path = Path(settings.VLM_GGUF_DIR) / variant.mmproj_file
+            from huggingface_hub import snapshot_download
+            d1_dir = snapshot_download(settings.D1_MODEL_ID, local_files_only=True, token=settings.HF_TOKEN or None)
+            logger.info(f"[OK] LiquidAI d1 triage snapshot cached at: {d1_dir}")
+        except Exception as e:
+            logger.warning(f"[WARN] LiquidAI d1 triage cache not verified ({settings.D1_MODEL_ID}): {e}")
+
+    # 3. VLM Captioner & Verifier (any registered llama_cpp GGUF variant or fallback)
+    backend_name = settings.CAPTION_PRIMARY_BACKEND
+    try:
+        from app.inference.vlm_registry import get_variant
+        variant = get_variant(backend_name)
+    except Exception:
+        variant = None
+
+    if variant is not None and variant.runtime == "llama_cpp":
+        logger.info(f"2/2 [Dense Action Captioning] Verifying {variant.label} ({variant.quantization} GGUF + llama.cpp)...")
+        try:
+            from inference_worker.vlm_service import VariantVLMService
+            svc = VariantVLMService(backend_name)
             llama_exe = Path(settings.LLAMA_CPP_PATH)
-            if not llama_exe.exists():
+            alt_server = llama_exe.parent / "llama-server.exe" if llama_exe.name.lower() in {"llama.exe", "llama"} else llama_exe
+            if not llama_exe.exists() and not alt_server.exists():
                 logger.warning(f"[WARN] llama executable not found at: {llama_exe}")
-            elif not model_path.exists() or not mmproj_path.exists():
-                logger.warning(f"[WARN] CapRL Q6 GGUF weights missing in: {settings.VLM_GGUF_DIR}")
             else:
-                logger.info(f"[OK] CapRL-Qwen3VL-4B Q6 weights ({model_path.stat().st_size / (1024**3):.1f} GB) and llama-server verified and ready.")
+                model_path = Path(svc._resolve_gguf_path(variant.model_file))
+                mmproj_path = Path(svc._resolve_gguf_path(variant.mmproj_file))
+                logger.info(
+                    f"[OK] {variant.label} weights ({model_path.stat().st_size / (1024**3):.1f} GB + mmproj {mmproj_path.stat().st_size / (1024**2):.0f} MB) verified."
+                )
                 if getattr(settings, "INFERENCE_WARMUP_QWEN", False):
-                    logger.info("      Warming up CapRL Q6 VLM service...")
-                    from inference_worker.vlm_service import VariantVLMService
-                    svc = VariantVLMService(backend_name)
+                    logger.info(f"      Warming up {variant.label} VLM service...")
                     svc.load()
                     svc.unload()
-                    logger.info("      [OK] CapRL Q6 warmed up successfully.")
+                    logger.info(f"      [OK] {variant.label} warmed up successfully.")
         except Exception as e:
-            logger.error(f"[ERROR] Failed to verify CapRL-Qwen3VL-4B Q6: {e}")
+            logger.error(f"[ERROR] Failed to verify {variant.label}: {e}")
     else:
         logger.info(f"2/2 [Dense Action Captioning] Preloading {backend_name}...")
         try:

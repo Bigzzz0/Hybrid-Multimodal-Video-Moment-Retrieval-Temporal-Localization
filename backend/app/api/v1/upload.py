@@ -61,10 +61,13 @@ def run_progressive_pipeline(video_id: str, file_path: str, filename: str):
             filename=filename,
             progress_callback=lambda vid, pct, msg, stg, det: sync_progress_adapter(vid, pct, msg, stg, "phase1", det)
         )
+    except Exception as e:
+        logger.error(f"Error in Phase 1 progressive pipeline for {video_id}: {e}")
+        sync_progress_adapter(video_id, 100, f"Error: {str(e)}", "error", "error")
+        return
 
-        # Background captioning starts after Phase 1 has already marked the
-        # video searchable. Q6 stays resident for this video and falls back
-        # to the production CapRL Q6 caption flow only.
+    # Phase 2 & 3 run in their own try/except so failures never overwrite a completed Phase 1 upload.
+    try:
         ingestion_manager.process_video_primary_captions(
             video_id=video_id,
             progress_callback=lambda vid, pct, msg, stg, det: sync_progress_adapter(vid, pct, msg, stg, "phase2", det)
@@ -75,8 +78,8 @@ def run_progressive_pipeline(video_id: str, file_path: str, filename: str):
                 progress_callback=lambda vid, pct, msg, stg, det: sync_progress_adapter(vid, pct, msg, stg, "phase3", det)
             )
     except Exception as e:
-        logger.error(f"Error in progressive pipeline for {video_id}: {e}")
-        sync_progress_adapter(video_id, 100, f"Error: {str(e)}", "error", "error")
+        logger.error(f"Error in Phase 2/3 background pipeline for {video_id}: {e}")
+        sync_progress_adapter(video_id, 100, f"Background triage/caption error: {str(e)}", "error", "phase2")
 
 @router.post("/upload")
 async def upload_video(file: UploadFile = File(...)):
@@ -104,13 +107,14 @@ async def upload_video(file: UploadFile = File(...)):
     with open(saved_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
-    # Immediately register with EventService so Anomaly Screening syncs instantly
-    try:
-        from app.gemma2.service import get_service
-        ev_service = get_service()
-        ev_service.register(saved_path, video_id=video_id, name=file.filename)
-    except Exception as exc:
-        logger.warning(f"Notice while registering video for anomaly screening: {exc}")
+    # Only register with legacy EventService when gemma2 backend is explicitly enabled
+    if settings.RETRIEVAL_BACKEND == "gemma2":
+        try:
+            from app.gemma2.service import get_service
+            ev_service = get_service()
+            ev_service.register(saved_path, video_id=video_id, name=file.filename)
+        except Exception as exc:
+            logger.warning(f"Notice while registering video for legacy gemma2 screening: {exc}")
 
     # Launch dedicated daemon thread to prevent blocking asyncio event loop
     worker_thread = threading.Thread(
@@ -125,6 +129,6 @@ async def upload_video(file: UploadFile = File(...)):
         "video_id": video_id,
         "filename": file.filename,
         "message": "Video uploaded successfully. Progressive ingestion started.",
-        "websocket_url": f"/ws/progress/{video_id}",
-        "status_url": f"/api/v1/ws/progress/{video_id}/status"
+        "websocket_url": f"/api/v1/ws/progress/{video_id}",
+        "status_url": f"/api/v1/progress/{video_id}/status"
     }

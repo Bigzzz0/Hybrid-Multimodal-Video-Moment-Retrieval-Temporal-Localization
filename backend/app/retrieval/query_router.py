@@ -9,6 +9,7 @@ class ClassroomQueryRouter:
 
     ACTION_TERMS = {
         "เดิน", "วิ่ง", "ยืน", "นั่ง", "ล้ม", "ลุก", "ยกมือ", "เขียน", "หยิบ", "ถือ", "วาง", "ส่ง", "คุย", "เข้า", "ออก", "เคลื่อน", "เลี้ยว",
+        "ปั่น", "ขี่", "ขับ", "สอน", "เดินวน", "แอบดู", "แอบส่อง", "บุกรุก", "น่าสงสัย",
         "walk", "walking", "run", "running", "stand", "standing", "sit", "sitting", "fall", "falling", "raise", "write", "pick", "hold", "holding", "put", "give", "talk", "enter", "leave", "move", "turn",
     }
     RELATION_TERMS = {
@@ -26,7 +27,10 @@ class ClassroomQueryRouter:
         (("พระพุทธรูป", "buddha statue"), "Buddha statue"),
         (("พระสงฆ์", "buddhist monk", "monk"), "Buddhist monk"),
         (("รูปปั้นแมว", "แมวกวัก", "cat statue", "lucky cat", "maneki-neko"), "cat statue"),
-        (("รถยนต์", "รถ", "car", "vehicle"), "car or vehicle"),
+        (("รถยนต์", "รถ", "รถกระบะ", "รถบรรทุก", "car", "vehicle"), "car or vehicle"),
+        (("จักรยาน", "ปั่นจักรยาน", "ขี่จักรยาน", "bicycle", "cyclist", "bike"), "bicycle or cyclist"),
+        (("มอเตอร์ไซค์", "จักรยานยนต์", "motorcycle", "motorbike", "scooter"), "motorcycle"),
+        (("ร่ม", "umbrella"), "umbrella"),
         (("กระเป๋า", "bag", "backpack"), "backpack or school bag"),
         (("โทรศัพท์", "มือถือ", "phone", "mobile", "smartphone"), "mobile phone"),
         (("หนังสือ", "book"), "book"),

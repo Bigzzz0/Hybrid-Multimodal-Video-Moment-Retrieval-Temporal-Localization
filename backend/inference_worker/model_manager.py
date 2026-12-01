@@ -9,12 +9,34 @@ from app.core.config import settings
 from app.core.logger import logger
 
 
+# Declarative VRAM mutual-exclusion policy for a 12 GB GPU.
+# Heavyweight VLMs and SAM evict incompatible residents before loading;
+# lightweight YOLO (~110 MB) can coexist with SigLIP (~780 MB) and d1-3B (~6.1 GB).
+MODEL_CONFLICTS: Dict[str, tuple[str, ...]] = {
+    "siglip": ("qwen8b", "q6", "sam", "d1"),
+    "yolo": ("qwen8b", "q6", "sam"),
+    "d1": ("qwen8b", "q6", "lfm3", "sam", "siglip"),
+    "qwen8b": ("d1", "q6", "lfm3", "sam", "siglip", "yolo"),
+    "q6": ("d1", "qwen8b", "lfm3", "sam", "siglip", "yolo"),
+    "lfm3": ("d1", "qwen8b", "q6", "sam", "siglip"),
+    "sam": ("d1", "qwen8b", "q6", "lfm3", "siglip", "yolo"),
+}
+
+
 class ModelManager:
     """Owns worker model lifecycle and exposes conservative VRAM telemetry."""
 
     def __init__(self) -> None:
         self.services: Dict[str, Any] = {}
-        self.states: Dict[str, str] = {"siglip": "unloaded", "q6": "unloaded", "sam": "unloaded"}
+        self.states: Dict[str, str] = {
+            "siglip": "unloaded",
+            "yolo": "unloaded",
+            "d1": "unloaded",
+            "q6": "unloaded",
+            "qwen8b": "unloaded",
+            "sam": "unloaded",
+            "lfm3": "unloaded",
+        }
         self.loaded_at: Dict[str, float] = {}
         self.current_model = ""
         self.current_task = ""
@@ -90,19 +112,10 @@ class ModelManager:
         if name in self.services:
             self.states[name] = "ready"
             return self.services[name]
-        # CapRL Q6 and SAM are large multimodal models. On a 12 GB
-        # card, loading any of them alongside SigLIP can leave no activation
-        # headroom. Keep every heavy VLM mutually exclusive with SigLIP and
-        # with the other heavy model; this is especially important when the
-        # background Q6 caption job follows Phase 1 indexing.
-        if name == "q6":
-            self.unload("sam")
-            self.unload("siglip")
-        elif name == "sam":
-            self.unload("q6")
-            # SAM 3.1 is the model that nearly fills this 12 GB card. Evict
-            # SigLIP before its allocation so the checkpoint can load safely.
-            self.unload("siglip")
+        # Enforce declarative VRAM conflict eviction on a 12 GB GPU before loading.
+        for conflict in MODEL_CONFLICTS.get(name, ()):
+            if conflict in self.services:
+                self.unload(conflict)
         if self._free_vram_mb() and self._free_vram_mb() < float(settings.VLM_MIN_FREE_VRAM_MB):
             self.unload_inactive(except_name=name)
         self.states[name] = "loading"

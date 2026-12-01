@@ -10,6 +10,8 @@ from app.inference.contracts import (
     AnswerResponse,
     CaptionRequest,
     CaptionResponse,
+    D1TriageRequest,
+    D1TriageResponse,
     EmbedImagesRequest,
     EmbedTextRequest,
     EmbeddingResponse,
@@ -19,6 +21,8 @@ from app.inference.contracts import (
     VLMUnloadResponse,
     VerifyRequest,
     VerifyResponse,
+    YoloTrackChunkRequest,
+    YoloTrackChunkResponse,
 )
 from app.inference.errors import (
     InferenceWorkerError,
@@ -80,11 +84,22 @@ class InferenceWorkerClient:
             return {"status": "unavailable", "error": str(exc)}
 
     def caption(self, request: CaptionRequest) -> CaptionResponse:
-        request.vlm_backend = "caprl_qwen3vl_4b_q6"
-        return self._post("/v1/vlm/caption", request.model_dump(), CaptionResponse)
+        if not getattr(request, "vlm_backend", None):
+            request.vlm_backend = settings.CAPTION_PRIMARY_BACKEND
+        return self._post(
+            "/v1/vlm/caption",
+            request.model_dump(),
+            CaptionResponse,
+            timeout_sec=settings.LLAMA_SERVER_REQUEST_TIMEOUT_SEC,
+        )
 
     def vlm_caption(self, request: CaptionRequest, timeout_sec: Optional[float] = None) -> CaptionResponse:
-        return self._post("/v1/vlm/caption", request.model_dump(), CaptionResponse, timeout_sec=timeout_sec)
+        if not getattr(request, "vlm_backend", None):
+            request.vlm_backend = settings.CAPTION_PRIMARY_BACKEND
+        effective_timeout = (
+            timeout_sec if timeout_sec is not None else settings.LLAMA_SERVER_REQUEST_TIMEOUT_SEC
+        )
+        return self._post("/v1/vlm/caption", request.model_dump(), CaptionResponse, timeout_sec=effective_timeout)
 
     def embed_text(self, request: EmbedTextRequest) -> EmbeddingResponse:
         return self._post("/v1/siglip/embed-text", request.model_dump(), EmbeddingResponse)
@@ -93,21 +108,59 @@ class InferenceWorkerClient:
         return self._post("/v1/siglip/embed-images", request.model_dump(), EmbeddingResponse)
 
     def verify(self, request: VerifyRequest) -> VerifyResponse:
-        request.vlm_backend = "caprl_qwen3vl_4b_q6"
-        return self._post("/v1/vlm/verify", request.model_dump(), VerifyResponse, timeout_sec=60.0)
+        if not getattr(request, "vlm_backend", None):
+            request.vlm_backend = settings.VLM_VERIFIER_BACKEND
+        return self._post(
+            "/v1/vlm/verify",
+            request.model_dump(),
+            VerifyResponse,
+            timeout_sec=settings.LLAMA_SERVER_REQUEST_TIMEOUT_SEC,
+        )
 
     def vlm_verify(self, request: VerifyRequest) -> VerifyResponse:
-        return self._post("/v1/vlm/verify", request.model_dump(), VerifyResponse, timeout_sec=60.0)
+        if not getattr(request, "vlm_backend", None):
+            request.vlm_backend = settings.VLM_VERIFIER_BACKEND
+        return self._post(
+            "/v1/vlm/verify",
+            request.model_dump(),
+            VerifyResponse,
+            timeout_sec=settings.LLAMA_SERVER_REQUEST_TIMEOUT_SEC,
+        )
 
     def vlm_unload(self, backend: str) -> VLMUnloadResponse:
         return self._post("/v1/vlm/unload", VLMUnloadRequest(vlm_backend=backend).model_dump(), VLMUnloadResponse)
 
     def answer(self, request: AnswerRequest) -> AnswerResponse:
-        request.vlm_backend = "caprl_qwen3vl_4b_q6"
-        return self._post("/v1/vlm/answer", request.model_dump(), AnswerResponse)
+        if not getattr(request, "vlm_backend", None):
+            request.vlm_backend = settings.VLM_VERIFIER_BACKEND
+        return self._post(
+            "/v1/vlm/answer",
+            request.model_dump(),
+            AnswerResponse,
+            timeout_sec=settings.LLAMA_SERVER_REQUEST_TIMEOUT_SEC,
+        )
 
     def ground(self, request: GroundRequest, timeout_sec: Optional[float] = None) -> GroundResponse:
         return self._post("/v1/sam/ground-video", request.model_dump(), GroundResponse, timeout_sec=timeout_sec)
+
+    def yolo_track_chunk(
+        self, request: YoloTrackChunkRequest, timeout_sec: Optional[float] = None
+    ) -> YoloTrackChunkResponse:
+        effective_timeout = (
+            timeout_sec if timeout_sec is not None else settings.LLAMA_SERVER_REQUEST_TIMEOUT_SEC
+        )
+        return self._post("/v1/yolo/track-chunk", request.model_dump(), YoloTrackChunkResponse, timeout_sec=effective_timeout)
+
+    def d1_triage_scenes(
+        self, request: D1TriageRequest, timeout_sec: Optional[float] = None
+    ) -> D1TriageResponse:
+        effective_timeout = (
+            timeout_sec if timeout_sec is not None else settings.LLAMA_SERVER_REQUEST_TIMEOUT_SEC
+        )
+        return self._post("/v1/d1/triage-scenes", request.model_dump(), D1TriageResponse, timeout_sec=effective_timeout)
+
+    def d1_unload(self) -> VLMUnloadResponse:
+        return self._post("/v1/d1/unload", {}, VLMUnloadResponse)
 
 
 inference_client = InferenceWorkerClient()

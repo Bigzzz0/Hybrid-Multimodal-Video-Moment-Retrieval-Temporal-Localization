@@ -13,17 +13,21 @@ from app.core.logger import logger
 from app.inference.contracts import (
     AnswerRequest,
     CaptionRequest,
+    D1TriageRequest,
     EmbedImagesRequest,
     EmbedTextRequest,
     GroundRequest,
     VerifyRequest,
     VLMUnloadRequest,
+    YoloTrackChunkRequest,
 )
+from inference_worker.d1_service import D1TriageService
 from inference_worker.model_manager import model_manager
 from inference_worker.vlm_service import VariantVLMService
 from inference_worker.sam_service import SAM31Grounder
 from inference_worker.scheduler import inference_scheduler
 from inference_worker.siglip_service import SigLIPService
+from inference_worker.yolo_service import YoloTrackingService
 from app.inference.vlm_registry import get_variant
 
 
@@ -130,31 +134,75 @@ async def answer(request: AnswerRequest, _: None = Depends(_authorize)):
     return await _run("q6", lambda: VariantVLMService("caprl_qwen3vl_4b_q6"), "answer", request, priority="vqa")
 
 
+def _resolve_vlm_backend(backend: str, default_backend: str) -> str:
+    return (backend or default_backend or "").strip()
+
+
 def _vlm_worker_name(backend: str) -> str:
+    resolved = _resolve_vlm_backend(backend, settings.CAPTION_PRIMARY_BACKEND)
     try:
-        variant = get_variant(backend)
+        variant = get_variant(resolved)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    if variant.runtime == "transformers_lfm":
+        return "lfm3"
+    if variant.backend == "qwen3_vl_8b_q4km":
+        return "qwen8b"
     return "q6"
+
+
+def _get_vlm_factory(backend: str) -> Callable[[], Any]:
+    resolved = _resolve_vlm_backend(backend, settings.CAPTION_PRIMARY_BACKEND)
+    variant = get_variant(resolved)
+    if variant.runtime == "transformers_lfm":
+        from inference_worker.lfm_service import LFM3VLService
+        return lambda: LFM3VLService(resolved)
+    return lambda: VariantVLMService(resolved)
 
 
 @app.post("/v1/vlm/caption")
 async def vlm_caption(request: CaptionRequest, _: None = Depends(_authorize)):
+    request.vlm_backend = _resolve_vlm_backend(request.vlm_backend, settings.CAPTION_PRIMARY_BACKEND)
     name = _vlm_worker_name(request.vlm_backend)
-    return await _run(name, lambda: VariantVLMService(request.vlm_backend), "caption", request, priority="ingestion")
+    return await _run(name, _get_vlm_factory(request.vlm_backend), "caption", request, priority="ingestion")
 
 
 @app.post("/v1/vlm/verify")
 async def vlm_verify(request: VerifyRequest, _: None = Depends(_authorize)):
+    request.vlm_backend = _resolve_vlm_backend(request.vlm_backend, settings.VLM_VERIFIER_BACKEND)
     name = _vlm_worker_name(request.vlm_backend)
-    return await _run(name, lambda: VariantVLMService(request.vlm_backend), "verify", request, priority="interactive_search")
+    return await _run(name, _get_vlm_factory(request.vlm_backend), "verify", request, priority="interactive_search")
+
+
+@app.post("/v1/vlm/answer")
+async def vlm_answer(request: AnswerRequest, _: None = Depends(_authorize)):
+    request.vlm_backend = _resolve_vlm_backend(request.vlm_backend, settings.VLM_VERIFIER_BACKEND)
+    name = _vlm_worker_name(request.vlm_backend)
+    return await _run(name, _get_vlm_factory(request.vlm_backend), "answer", request, priority="vqa")
 
 
 @app.post("/v1/vlm/unload")
 async def vlm_unload(request: VLMUnloadRequest, _: None = Depends(_authorize)):
-    name = _vlm_worker_name(request.vlm_backend)
+    resolved = _resolve_vlm_backend(request.vlm_backend, settings.CAPTION_PRIMARY_BACKEND)
+    name = _vlm_worker_name(resolved)
     model_manager.unload(name)
-    return {"status": "unloaded", "backend": request.vlm_backend, "model_state": model_manager.states.get(name, "unloaded")}
+    return {"status": "unloaded", "backend": resolved, "model_state": model_manager.states.get(name, "unloaded")}
+
+
+@app.post("/v1/yolo/track-chunk")
+async def yolo_track_chunk(request: YoloTrackChunkRequest, _: None = Depends(_authorize)):
+    return await _run("yolo", YoloTrackingService, "track_chunk", request, priority="ingestion")
+
+
+@app.post("/v1/d1/triage-scenes")
+async def d1_triage_scenes(request: D1TriageRequest, _: None = Depends(_authorize)):
+    return await _run("d1", D1TriageService, "triage_scenes", request, priority="ingestion")
+
+
+@app.post("/v1/d1/unload")
+async def d1_unload(_: None = Depends(_authorize)):
+    model_manager.unload("d1")
+    return {"status": "unloaded", "backend": "d1_triage", "model_state": model_manager.states.get("d1", "unloaded")}
 
 
 @app.post("/v1/sam/ground-video")

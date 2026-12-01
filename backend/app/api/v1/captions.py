@@ -13,6 +13,7 @@ from app.pipeline.ingestion_manager import ingestion_manager
 from app.retrieval.vlm_artifacts import vlm_artifact_store
 
 router = APIRouter()
+_rebuild_lock = threading.Lock()
 
 
 def _video_exists(video_id: str) -> bool:
@@ -104,18 +105,29 @@ def rebuild_captions(
 ) -> Dict[str, Any]:
     if not _video_exists(video_id):
         raise HTTPException(status_code=404, detail="video not found")
-    thread = threading.Thread(
-        target=ingestion_manager.process_video_primary_captions,
-        kwargs={"video_id": video_id, "max_frames_per_scene": max_frames, "force": force},
-        daemon=True,
-    )
-    thread.start()
+    with _rebuild_lock:
+        if ingestion_manager.is_caption_job_running(video_id):
+            return {
+                "status": "already_running",
+                "video_id": video_id,
+                "resume": not force,
+                "max_frames": max_frames,
+                "message": "Anomaly triage & captioning is already running for this video.",
+            }
+        ingestion_manager.active_caption_jobs.add(str(video_id))
+        ingestion_manager.cancelled_caption_jobs.discard(str(video_id))
+        thread = threading.Thread(
+            target=ingestion_manager.process_video_primary_captions,
+            kwargs={"video_id": video_id, "max_frames_per_scene": max_frames, "force": force},
+            daemon=True,
+        )
+        thread.start()
     return {
         "status": "started",
         "video_id": video_id,
         "resume": not force,
         "max_frames": max_frames,
-        "message": f"Primary Q6 caption rebuild started in background with {max_frames} frames/scene.",
+        "message": f"Anomaly triage & caption rebuild started in background with {max_frames} frames/scene.",
     }
 
 

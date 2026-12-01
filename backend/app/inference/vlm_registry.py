@@ -24,6 +24,9 @@ class VLMVariant:
     mmproj_file: str = ""
     research_only: bool = False
     enabled: bool = True
+    server_port: int = 18100
+    vram_budget_mb: int = 7500
+    ctx_size: int = 6144
 
     def public_dict(self) -> dict:
         data = asdict(self)
@@ -44,6 +47,39 @@ _VARIANTS: Dict[str, VLMVariant] = {
         model_file="CapRL-Qwen3VL-4B-q6_k.gguf",
         mmproj_file="CapRL-Qwen3VL-4B-mmproj-Q8_0.gguf",
         research_only=True,
+        server_port=18101,
+        vram_budget_mb=7400,
+        ctx_size=6144,
+    ),
+    "qwen3_vl_8b_q4km": VLMVariant(
+        backend="qwen3_vl_8b_q4km",
+        label="Qwen3-VL-8B-Instruct Q4_K_M",
+        model_id="Qwen/Qwen3-VL-8B-Instruct-GGUF",
+        revision="main",
+        runtime="llama_cpp",
+        input_mode="frames",
+        quantization="Q4_K_M",
+        model_file="Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+        mmproj_file="mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf",
+        research_only=False,
+        enabled=True,
+        server_port=18102,
+        vram_budget_mb=8912,
+        ctx_size=6144,
+    ),
+    "lfm3_vl_2b": VLMVariant(
+        backend="lfm3_vl_2b",
+        label="LFM3-VL-2B (Liquid AI)",
+        model_id="LiquidAI/LFM3-VL-2B",
+        revision="main",
+        runtime="transformers_lfm",
+        input_mode="frames",
+        quantization="4bit_nf4",
+        research_only=False,
+        enabled=True,
+        server_port=18103,
+        vram_budget_mb=4500,
+        ctx_size=4096,
     ),
 }
 

@@ -21,7 +21,7 @@ def test_production_registry_only_exposes_q6():
 
 def test_caption_request_defaults_to_production_frame_contract():
     request = CaptionRequest(frame_paths=[r"C:\frames\scene.jpg"], timestamps=[2.0])
-    assert request.vlm_backend == "caprl_qwen3vl_4b_q6"
+    assert request.vlm_backend == ""
     assert request.release_after is False
     assert request.max_new_tokens == 256
 

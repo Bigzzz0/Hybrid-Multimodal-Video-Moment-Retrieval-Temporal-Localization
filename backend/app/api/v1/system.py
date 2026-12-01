@@ -8,6 +8,7 @@ from fastapi import APIRouter
 from app.core.config import settings
 from app.db.connection import db_manager
 from app.inference.client import inference_client
+from app.inference.vlm_registry import get_variant
 
 router = APIRouter()
 
@@ -72,6 +73,8 @@ def get_system_telemetry():
         "qwen_verifications_v2",
         "vlm_caption_artifacts_v1",
         "vlm_artifact_metadata_v1",
+        "d1_triage_v1",
+        "d1_triage_v2",
     ]
     for t_name in table_names:
         try:
@@ -89,6 +92,15 @@ def get_system_telemetry():
         tables_stats["index_metadata"] = 0
 
     # 4. Model Registry Configuration
+    try:
+        verifier_variant = get_variant(settings.VLM_VERIFIER_BACKEND)
+    except Exception:
+        verifier_variant = None
+    try:
+        captioner_variant = get_variant(settings.CAPTION_PRIMARY_BACKEND)
+    except Exception:
+        captioner_variant = None
+
     models_info = {
         "visual_encoder": {
             "name": "SigLIP 2 (NaFlex)",
@@ -97,16 +109,30 @@ def get_system_telemetry():
             "index_version": settings.VISUAL_INDEX_VERSION,
             "acceleration": "CUDA FP16 / Tensor Cores" if torch.cuda.is_available() else "CPU"
         },
+        "yolo_tracker": {
+            "enabled": settings.ENABLE_YOLO_TRACK_INGESTION,
+            "model_path": settings.YOLO_MODEL_PATH,
+            "heartbeat_sec": settings.YOLO_HEARTBEAT_SEC,
+            "chunk_sec": settings.YOLO_CHUNK_SEC,
+        },
+        "d1_triage": {
+            "enabled": settings.ENABLE_D1_TRIAGE,
+            "model_id": settings.D1_MODEL_ID,
+            "risk_threshold": settings.D1_RISK_THRESHOLD,
+            "selective_caption_only": settings.D1_SELECTIVE_CAPTION_ONLY,
+        },
         "visual_temporal_reranker": {
-            "name": "CapRL-Qwen3VL-4B Q6_K (top candidates)",
-            "model_id": settings.QWEN_VL_MODEL_ID,
-            "quantization": "Q6_K GGUF / llama.cpp CUDA"
+            "name": verifier_variant.label if verifier_variant else settings.VLM_VERIFIER_BACKEND,
+            "backend": settings.VLM_VERIFIER_BACKEND,
+            "model_id": verifier_variant.model_id if verifier_variant else settings.QWEN_VL_MODEL_ID,
+            "quantization": f"{verifier_variant.quantization} / {verifier_variant.runtime}" if verifier_variant else "unknown",
         },
         "primary_captioner": {
-            "name": "CapRL-Qwen3VL-4B Q6_K",
+            "name": captioner_variant.label if captioner_variant else settings.CAPTION_PRIMARY_BACKEND,
             "backend": settings.CAPTION_PRIMARY_BACKEND,
+            "model_id": captioner_variant.model_id if captioner_variant else "",
             "artifact_version": settings.CAPTION_ARTIFACT_VERSION,
-            "runtime": "llama.cpp CUDA",
+            "runtime": captioner_variant.runtime if captioner_variant else "unknown",
         },
         "sam_grounder": {
             "name": "SAM 3.1 text-grounded segmentation",

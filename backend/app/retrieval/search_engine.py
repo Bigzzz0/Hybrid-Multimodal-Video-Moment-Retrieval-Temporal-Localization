@@ -77,14 +77,42 @@ class HybridMomentSearchEngine:
             return rows[:limit]
 
     def _caption_rows(self, query: str, video_id: str) -> List[Dict[str, Any]]:
-        """Search active versioned captions, then retain legacy captions as fallback."""
+        """Search active versioned captions and structured object tags, then retain legacy captions as fallback."""
         try:
             artifact_rows = vlm_artifact_store.caption_rows(video_id, settings.CAPTION_PRIMARY_BACKEND)
+            if not artifact_rows and settings.CAPTION_FALLBACK_BACKEND:
+                artifact_rows = vlm_artifact_store.caption_rows(video_id, settings.CAPTION_FALLBACK_BACKEND)
         except Exception:
             artifact_rows = []
         if artifact_rows:
             for row in artifact_rows:
-                row["_score"] = _lexical_score(str(row.get("caption", "")), query)
+                caption_text = str(row.get("caption", ""))
+                structured_raw = str(row.get("structured_json", "") or "")
+                object_text = ""
+                if structured_raw:
+                    try:
+                        structured = json.loads(structured_raw)
+                        objs = structured.get("objects", []) or []
+                        attrs = structured.get("attributes", []) or []
+                        acts = structured.get("actions", []) or []
+                        temp_ev = structured.get("temporal_events", []) or []
+                        act_tags = structured.get("action_tags", []) or []
+                        tags = (
+                            [str(x) for x in objs if x]
+                            + [str(x) for x in attrs if x]
+                            + [str(x) for x in acts if x]
+                            + [str(x) for x in temp_ev if x]
+                            + [str(x).replace("_", " ") for x in act_tags if x]
+                        )
+                        if tags:
+                            object_text = " ".join(tags)
+                    except Exception:
+                        pass
+                caption_score = _lexical_score(caption_text, query)
+                object_score = _lexical_score(object_text, query) if object_text else 0.0
+                row["_caption_score"] = float(caption_score)
+                row["_object_score"] = float(object_score)
+                row["_score"] = float(max(caption_score, object_score))
             return [row for row in artifact_rows if float(row.get("_score", 0.0)) > 0.0]
 
         # Existing videos may only have the legacy Qwen caption column while
@@ -206,6 +234,345 @@ class HybridMomentSearchEngine:
         return grouped
 
     @staticmethod
+    def _load_triage_rows(video_id: str) -> List[Dict[str, Any]]:
+        """Load valid d1_triage_v2 rows for video_id, cleanly falling back to d1_triage_v1."""
+        vid = str(video_id)
+        for table_name in ("d1_triage_v2", "d1_triage_v1"):
+            try:
+                tbl = db_manager.get_table(table_name)
+                rows = HybridMomentSearchEngine._rows(tbl, f"video_id = '{vid}'", 10000)
+                valid = [
+                    r for r in rows
+                    if str(r.get("scene_id") or "") and str(r.get("video_id") or "") == vid
+                ]
+                if valid:
+                    return valid
+            except Exception:
+                continue
+        return []
+
+    @staticmethod
+    def _extract_triage_intents(query: str) -> Dict[str, Any]:
+        """Span-masked longest-match Thai/English intent extractor preventing substring collisions."""
+        q_low = " ".join((query or "").casefold().split())
+        if not q_low:
+            return {"wants_risk": False, "wants_walk": False, "wants_vehicle": False, "wanted_tags": set(), "wanted_colors": set()}
+
+        # Longest phrases are matched and masked first so "รถยนต์วิ่งผ่าน" never triggers "วิ่ง",
+        # and "คนเดินวน" never triggers normal "เดิน".
+        phrase_intents: List[Tuple[str, Tuple[str, ...]]] = [
+            # Vehicle motion disambiguators (MUST mask before "วิ่ง")
+            ("รถยนต์วิ่งผ่าน", ("vehicle",)),
+            ("รถยนต์แล่นผ่าน", ("vehicle",)),
+            ("รถยนต์ขับผ่าน", ("vehicle",)),
+            ("รถยนต์วิ่ง", ("vehicle",)),
+            ("รถวิ่งผ่าน", ("vehicle",)),
+            ("รถวิ่ง", ("vehicle",)),
+            ("วิ่งผ่าน", ("vehicle",)),
+            ("รถกระบะ", ("vehicle",)),
+            ("รถบรรทุก", ("vehicle",)),
+            ("มอเตอร์ไซค์", ("vehicle",)),
+            ("จักรยาน", ("vehicle",)),
+            ("รถยนต์", ("vehicle",)),
+            ("รถตู้", ("vehicle",)),
+            ("รถบัส", ("vehicle",)),
+            ("รถเมล์", ("vehicle",)),
+            ("bicycle", ("vehicle",)),
+            ("vehicle", ("vehicle",)),
+            ("driving", ("vehicle",)),
+            ("truck", ("vehicle",)),
+            ("bike", ("vehicle",)),
+            ("car", ("vehicle",)),
+            ("รถ", ("vehicle",)),
+            # Hallway action & anomaly phrases (MUST mask before "เดิน", "ยืน", "นั่ง")
+            ("วางกระเป๋าทิ้งไว้", ("unattended_bag_drop", "object_drop_or_theft", "risk")),
+            ("ทิ้งกระเป๋า", ("unattended_bag_drop", "object_drop_or_theft", "risk")),
+            ("ลืมกระเป๋า", ("unattended_bag_drop", "object_drop_or_theft", "risk")),
+            ("unattended bag", ("unattended_bag_drop", "object_drop_or_theft", "risk")),
+            ("abandoned bag", ("unattended_bag_drop", "object_drop_or_theft", "risk")),
+            ("left bag", ("unattended_bag_drop", "object_drop_or_theft", "risk")),
+            ("คนเดินวน", ("loitering_pacing", "risk")),
+            ("เดินวนเวียน", ("loitering_pacing", "risk")),
+            ("เดินไปมา", ("loitering_pacing", "risk")),
+            ("เดินวน", ("loitering_pacing", "risk")),
+            ("pacing back and forth", ("loitering_pacing", "risk")),
+            ("loitering", ("loitering_pacing", "risk")),
+            ("loiter", ("loitering_pacing", "risk")),
+            ("pacing", ("loitering_pacing", "risk")),
+            ("prowl", ("loitering_pacing", "risk")),
+            ("ก้มเก็บของ", ("bending_picking_up",)),
+            ("ก้มหยิบของ", ("bending_picking_up",)),
+            ("ก้มลงพื้น", ("bending_picking_up",)),
+            ("นั่งยอง", ("bending_picking_up",)),
+            ("picking up", ("bending_picking_up",)),
+            ("pick up", ("bending_picking_up",)),
+            ("bending down", ("bending_picking_up",)),
+            ("crouching", ("bending_picking_up",)),
+            ("crouch", ("bending_picking_up",)),
+            ("stooping", ("bending_picking_up",)),
+            ("ก้มเก็บ", ("bending_picking_up",)),
+            ("ก้ม", ("bending_picking_up",)),
+            ("คนวิ่งหนี", ("running_rushing", "risk")),
+            ("วิ่งหนี", ("running_rushing", "risk")),
+            ("วิ่งไล่", ("running_rushing", "risk")),
+            ("คนวิ่ง", ("running_rushing",)),
+            ("running", ("running_rushing",)),
+            ("sprinting", ("running_rushing",)),
+            ("rushing", ("running_rushing",)),
+            ("sprint", ("running_rushing",)),
+            ("jogging", ("running_rushing",)),
+            ("วิ่ง", ("running_rushing",)),
+            ("นอนบนพื้น", ("falling_collapsed", "falling_or_fighting", "risk")),
+            ("เป็นลม", ("falling_collapsed", "falling_or_fighting", "risk")),
+            ("หกล้ม", ("falling_collapsed", "falling_or_fighting", "risk")),
+            ("collapsed", ("falling_collapsed", "falling_or_fighting", "risk")),
+            ("collapse", ("falling_collapsed", "falling_or_fighting", "risk")),
+            ("falling", ("falling_collapsed", "falling_or_fighting", "risk")),
+            ("faint", ("falling_collapsed", "falling_or_fighting", "risk")),
+            ("ล้ม", ("falling_collapsed", "falling_or_fighting", "risk")),
+            ("จับลูกบิด", ("peering_or_tampering", "risk")),
+            ("งัดตู้", ("peering_or_tampering", "risk")),
+            ("ล็อกเกอร์", ("peering_or_tampering", "risk")),
+            ("ชะโงกมอง", ("peering_or_tampering", "risk")),
+            ("แอบส่อง", ("peering_or_tampering", "risk")),
+            ("แอบดู", ("peering_or_tampering", "risk")),
+            ("tampering", ("peering_or_tampering", "risk")),
+            ("tamper", ("peering_or_tampering", "risk")),
+            ("peering", ("peering_or_tampering", "risk")),
+            ("peeking", ("peering_or_tampering", "risk")),
+            ("doorknob", ("peering_or_tampering", "risk")),
+            ("locker", ("peering_or_tampering", "risk")),
+            ("รื้อกระเป๋า", ("object_drop_or_theft", "risk")),
+            ("หอบอุปกรณ์", ("object_drop_or_theft", "risk")),
+            ("ขโมย", ("object_drop_or_theft", "risk")),
+            ("steal", ("object_drop_or_theft", "risk")),
+            ("theft", ("object_drop_or_theft", "risk")),
+            ("rummag", ("object_drop_or_theft", "risk")),
+            ("หลบหลังเสา", ("evasive_behavior", "risk")),
+            ("หลบมุม", ("evasive_behavior", "risk")),
+            ("evasive", ("evasive_behavior", "risk")),
+            ("hiding", ("evasive_behavior", "risk")),
+            ("ผลักกัน", ("fighting_or_vandalism", "falling_or_fighting", "risk")),
+            ("ขว้างของ", ("fighting_or_vandalism", "falling_or_fighting", "risk")),
+            ("เตะประตู", ("fighting_or_vandalism", "falling_or_fighting", "risk")),
+            ("ชกต่อย", ("fighting_or_vandalism", "falling_or_fighting", "risk")),
+            ("ทะเลาะ", ("fighting_or_vandalism", "falling_or_fighting", "risk")),
+            ("vandal", ("fighting_or_vandalism", "falling_or_fighting", "risk")),
+            ("fight", ("fighting_or_vandalism", "falling_or_fighting", "risk")),
+            ("shov", ("fighting_or_vandalism", "falling_or_fighting", "risk")),
+            ("kick", ("fighting_or_vandalism", "falling_or_fighting", "risk")),
+            # General risk / anomaly terms
+            ("น่าสงสัย", ("risk",)),
+            ("ผิดปกติ", ("risk",)),
+            ("บุกรุก", ("risk",)),
+            ("อันตราย", ("risk",)),
+            ("suspicious", ("risk",)),
+            ("intrusion", ("risk",)),
+            ("anomal", ("risk",)),
+            ("danger", ("risk",)),
+            # Routine walking (after loitering/pacing masked out)
+            ("คนเดินผ่าน", ("walk",)),
+            ("เดินผ่าน", ("walk",)),
+            ("กำลังเดิน", ("walk",)),
+            ("คนเดิน", ("walk",)),
+            ("pedestrian", ("walk",)),
+            ("walking", ("walk",)),
+            ("stroll", ("walk",)),
+            ("walk", ("walk",)),
+            ("เดิน", ("walk",)),
+        ]
+        phrase_intents.sort(key=lambda item: len(item[0]), reverse=True)
+
+        masked = q_low
+        wants_risk = False
+        wants_walk = False
+        wants_vehicle = False
+        wanted_tags: set[str] = set()
+
+        for phrase, intents in phrase_intents:
+            if phrase in masked:
+                masked = masked.replace(phrase, " " * len(phrase))
+                for intent in intents:
+                    if intent == "risk":
+                        wants_risk = True
+                    elif intent == "walk":
+                        wants_walk = True
+                    elif intent == "vehicle":
+                        wants_vehicle = True
+                    else:
+                        wanted_tags.add(intent)
+
+        color_groups = {
+            "dark": ("สีดำ", "ดำ", "เข้ม", "black", "dark"),
+            "white_light": ("สีขาว", "ขาว", "สีเงิน", "บรอนซ์", "เทา", "white", "silver", "light", "gray", "grey"),
+            "red_orange": ("สีแดง", "แดง", "สีส้ม", "ส้ม", "red", "orange"),
+            "blue": ("สีน้ำเงิน", "น้ำเงิน", "สีฟ้า", "ฟ้า", "blue", "navy", "cyan"),
+            "green_yellow": ("สีเขียว", "เขียว", "สีเหลือง", "เหลือง", "green", "yellow"),
+        }
+        wanted_colors = {cname for cname, terms in color_groups.items() if any(t in q_low for t in terms)}
+
+        return {
+            "wants_risk": wants_risk,
+            "wants_walk": wants_walk,
+            "wants_vehicle": wants_vehicle,
+            "wanted_tags": wanted_tags,
+            "wanted_colors": wanted_colors,
+        }
+
+    @classmethod
+    def _compute_d1_triage_signals(cls, video_id: str, query: str) -> Tuple[Dict[str, float], Dict[str, Dict[str, Any]], Dict[str, Any]]:
+        intents = cls._extract_triage_intents(query)
+        wants_risk = intents["wants_risk"]
+        wants_walk = intents["wants_walk"]
+        wants_vehicle = intents["wants_vehicle"]
+        wanted_tags = intents["wanted_tags"]
+        wanted_colors = intents["wanted_colors"]
+
+        if not (wants_risk or wants_walk or wants_vehicle or wanted_tags or wanted_colors):
+            return {}, {}, intents
+
+        rows = cls._load_triage_rows(video_id)
+        if not rows:
+            return {}, {}, intents
+
+        scores: Dict[str, float] = {}
+        row_by_scene: Dict[str, Dict[str, Any]] = {}
+        threshold = float(getattr(settings, "D1_RISK_THRESHOLD", 0.38))
+
+        for row in rows:
+            sid = str(row.get("scene_id") or "")
+            if not sid:
+                continue
+            row_by_scene[sid] = row
+            raw_d1 = float(row.get("d1_risk_score", 0.0) or 0.0)
+            fused_val = row.get("fused_risk_score")
+            risk = float(fused_val) if fused_val is not None else raw_d1
+            if risk == 0.0 and raw_d1 > 0.0:
+                risk = raw_d1
+            person_p = float(row.get("person_prob", 0.0) or 0.0)
+            vehicle_p = float(row.get("vehicle_prob", 0.0) or 0.0)
+            behavior = str(row.get("behavior_label") or "")
+            color = str(row.get("primary_color") or "none")
+            vlm_status = str(row.get("vlm_status") or "unverified")
+
+            try:
+                action_tags = set(json.loads(str(row.get("action_tags_json") or "[]")))
+            except Exception:
+                action_tags = set()
+            try:
+                flags = json.loads(str(row.get("flags_json") or "{}"))
+                if not isinstance(flags, dict):
+                    flags = {}
+            except Exception:
+                flags = {}
+            try:
+                kin = json.loads(str(row.get("kinematics_json") or "{}"))
+                kin_events = list(kin.get("events") or []) if isinstance(kin, dict) else []
+            except Exception:
+                kin_events = []
+
+            kin_tags = {str(ev.get("tag") or "") for ev in kin_events if ev.get("tag")}
+            all_scene_tags = set(action_tags) | kin_tags
+            if behavior:
+                all_scene_tags.add(behavior)
+
+            signals: List[float] = []
+            if wanted_tags:
+                matched = wanted_tags.intersection(all_scene_tags)
+                if matched:
+                    tag_score = 0.85
+                    for tag in matched:
+                        if tag in flags:
+                            tag_score = max(tag_score, float(flags.get(tag, 0.0) or 0.0))
+                        for ev in kin_events:
+                            if str(ev.get("tag") or "") == tag:
+                                tag_score = max(tag_score, float(ev.get("confidence", 0.0) or 0.0))
+                    signals.append(min(1.0, max(0.65, tag_score)))
+                else:
+                    # Check soft orthogonal flag probability even if below hard tag threshold
+                    for tag in wanted_tags:
+                        flag_p = float(flags.get(tag, 0.0) or 0.0)
+                        if flag_p >= 0.40:
+                            signals.append(min(0.85, flag_p))
+
+            if wants_risk and risk > 0.0:
+                signals.append(min(1.0, risk * 1.25 if risk >= threshold else risk * 0.6))
+            if wants_walk and (behavior in {"walking_transit", "routine_activity"} or person_p >= 0.5):
+                signals.append(max(0.5 if behavior in {"walking_transit", "routine_activity"} else 0.0, person_p))
+            if wants_vehicle and (behavior == "vehicle_driving" or vehicle_p >= 0.5):
+                signals.append(max(0.5 if behavior == "vehicle_driving" else 0.0, vehicle_p))
+            if wanted_colors and color in wanted_colors and color != "none":
+                signals.append(0.85)
+
+            if signals:
+                base_score = min(1.0, max(signals))
+                if vlm_status == "confirmed" and (wants_risk or wanted_tags):
+                    base_score = min(1.0, base_score + 0.15)
+                elif vlm_status == "refuted" and (wants_risk or wanted_tags):
+                    base_score = base_score * 0.30
+                scores[sid] = round(float(base_score), 4)
+
+        return scores, row_by_scene, intents
+
+    @classmethod
+    def _d1_triage_scores_by_scene(cls, video_id: str, query: str) -> Dict[str, float]:
+        """Score scenes using persisted LiquidAI d1-3B risk/behavior/color/kinematics metadata."""
+        scores, _, _ = cls._compute_d1_triage_signals(video_id, query)
+        return scores
+
+    @classmethod
+    def _d1_triage_frame_scores(cls, video_id: str, query: str, frames: List[Dict[str, Any]]) -> np.ndarray:
+        """Localize triage boost to matching kinematic event windows [t_start-1.5, t_end+1.5]."""
+        if not frames:
+            return np.zeros(0, dtype=np.float32)
+        scene_scores, row_by_scene, intents = cls._compute_d1_triage_signals(video_id, query)
+        if not scene_scores:
+            return np.zeros(len(frames), dtype=np.float32)
+
+        wanted_tags = intents["wanted_tags"]
+        wants_risk = intents["wants_risk"]
+
+        # Pre-parse matching kinematic intervals per scene
+        scene_windows: Dict[str, List[Tuple[float, float]]] = {}
+        for sid, row in row_by_scene.items():
+            if sid not in scene_scores:
+                continue
+            try:
+                kin = json.loads(str(row.get("kinematics_json") or "{}"))
+                kin_events = list(kin.get("events") or []) if isinstance(kin, dict) else []
+            except Exception:
+                kin_events = []
+            if not kin_events:
+                continue
+            matched_events = [
+                ev for ev in kin_events
+                if (wanted_tags and str(ev.get("tag") or "") in wanted_tags)
+                or (not wanted_tags and wants_risk)
+            ]
+            if matched_events:
+                scene_windows[sid] = [
+                    (float(ev.get("t_start", 0.0)) - 1.5, float(ev.get("t_end", 0.0)) + 1.5)
+                    for ev in matched_events
+                ]
+
+        out = np.zeros(len(frames), dtype=np.float32)
+        for idx, frame in enumerate(frames):
+            sid = str(frame.get("scene_id") or "")
+            base = scene_scores.get(sid, 0.0)
+            if base <= 0.0:
+                continue
+            windows = scene_windows.get(sid)
+            if not windows:
+                out[idx] = base
+            else:
+                ts = float(frame.get("timestamp", 0.0))
+                if any(w0 <= ts <= w1 for w0, w1 in windows):
+                    out[idx] = base
+                else:
+                    out[idx] = round(float(base * 0.35), 4)
+        return out
+
+    @staticmethod
     def _normalize_display(signal: np.ndarray) -> np.ndarray:
         if len(signal) == 0:
             return signal
@@ -301,6 +668,8 @@ class HybridMomentSearchEngine:
         scene_by_id = {str(scene.get("id")): scene for scene in scenes}
         try:
             all_artifact_captions = vlm_artifact_store.caption_rows(video_id, settings.CAPTION_PRIMARY_BACKEND)
+            if not all_artifact_captions and settings.CAPTION_FALLBACK_BACKEND:
+                all_artifact_captions = vlm_artifact_store.caption_rows(video_id, settings.CAPTION_FALLBACK_BACKEND)
         except Exception:
             all_artifact_captions = []
         all_caption_by_scene = {str(row.get("id")): str(row.get("caption", "") or "") for row in all_artifact_captions}
@@ -308,10 +677,13 @@ class HybridMomentSearchEngine:
         caption_text_by_scene = {str(row.get("id")): str(row.get("caption", "") or "") for row in caption_rows}
         try:
             caption_metadata = vlm_artifact_store.metadata(video_id, settings.CAPTION_PRIMARY_BACKEND)
+            if not caption_metadata and settings.CAPTION_FALLBACK_BACKEND:
+                caption_metadata = vlm_artifact_store.metadata(video_id, settings.CAPTION_FALLBACK_BACKEND)
         except Exception:
             caption_metadata = None
+        active_backend = settings.CAPTION_PRIMARY_BACKEND if (caption_metadata and caption_metadata.get("status") == "ready") else (settings.CAPTION_FALLBACK_BACKEND or settings.CAPTION_PRIMARY_BACKEND)
         caption_status = str((caption_metadata or {}).get("build_status", (caption_metadata or {}).get("status", "legacy" if (caption_rows or all_artifact_captions) else "unavailable")))
-        caption_model_id = (caption_metadata or {}).get("model_id") or (get_variant(settings.CAPTION_PRIMARY_BACKEND).model_id if (caption_rows or all_artifact_captions) else None)
+        caption_model_id = (caption_metadata or {}).get("model_id") or (get_variant(active_backend).model_id if (caption_rows or all_artifact_captions) else None)
         caption_fallback_used = bool((caption_metadata or {}).get("fallback_count", 0))
         if (caption_rows or all_artifact_captions) and caption_status == "ready":
             if caption_model_id and caption_model_id not in models_used:
@@ -319,43 +691,76 @@ class HybridMomentSearchEngine:
         if caption_status in {"pending", "running"}:
             warnings.append("caption_backfill_pending")
         caption_by_scene: Dict[str, float] = {}
+        object_by_scene: Dict[str, float] = {}
         for row in caption_rows:
             scene_id = str(row.get("id"))
             score = float(row.get("_score", row.get("score", 0.0)) or 0.0)
             if score <= 0.0:
                 score = _lexical_score(str(row.get("caption", "")), query)
             caption_by_scene[scene_id] = max(caption_by_scene.get(scene_id, 0.0), score)
+            obj_score = float(row.get("_object_score", 0.0) or 0.0)
+            if obj_score > 0.0:
+                object_by_scene[scene_id] = max(object_by_scene.get(scene_id, 0.0), obj_score)
         caption_relevance = np.asarray([caption_by_scene.get(str(frame.get("scene_id")), 0.0) for frame in frames], dtype=np.float32)
+        object_relevance = np.asarray([object_by_scene.get(str(frame.get("scene_id")), 0.0) for frame in frames], dtype=np.float32)
+        triage_relevance = self._d1_triage_frame_scores(video_id, query, frames)
 
         visual_rank = [{"id": str(frame.get("id")), "timestamp": float(frame.get("timestamp", 0.0)), "score": float(score), "frame": frame}
                        for frame, score in zip(frames, visual_relevance)]
         caption_rank = [{"id": str(frame.get("id")), "timestamp": float(frame.get("timestamp", 0.0)), "score": float(score), "frame": frame}
                         for frame, score in zip(frames, caption_relevance) if score > 0]
+        object_rank = [{"id": str(frame.get("id")), "timestamp": float(frame.get("timestamp", 0.0)), "score": float(score), "frame": frame}
+                       for frame, score in zip(frames, object_relevance) if score > 0]
+        triage_rank = [{"id": str(frame.get("id")), "timestamp": float(frame.get("timestamp", 0.0)), "score": float(score), "frame": frame}
+                       for frame, score in zip(frames, triage_relevance) if score > 0]
         visual_rank.sort(key=lambda item: (-item["score"], item["timestamp"], item["id"]))
         caption_rank.sort(key=lambda item: (-item["score"], item["timestamp"], item["id"]))
+        object_rank.sort(key=lambda item: (-item["score"], item["timestamp"], item["id"]))
+        triage_rank.sort(key=lambda item: (-item["score"], item["timestamp"], item["id"]))
+
         tuned_visual, tuned_caption = self._fusion_weights()
-        caption_weight = tuned_caption if caption_rank else 0.0
-        visual_weight = 1.0 if not caption_rank else tuned_visual
+        ranked_lists = {"visual": visual_rank}
+        weights = {"visual": tuned_visual}
         if caption_rank:
-            total_weight = visual_weight + caption_weight
-            visual_weight, caption_weight = visual_weight / total_weight, caption_weight / total_weight
-        fused = self.rrf.fuse({"visual": visual_rank, "caption": caption_rank}, {"visual": visual_weight, "caption": caption_weight})
+            ranked_lists["caption"] = caption_rank
+            weights["caption"] = tuned_caption
+        if object_rank:
+            ranked_lists["object"] = object_rank
+            weights["object"] = 0.35
+            weights["visual"] *= 0.70
+            if "caption" in weights:
+                weights["caption"] *= 0.70
+        if triage_rank:
+            ranked_lists["triage"] = triage_rank
+            weights["triage"] = 0.20
+        total_weight = sum(weights.values())
+        weights = {k: v / total_weight for k, v in weights.items()}
+        fused = self.rrf.fuse(ranked_lists, weights) if len(ranked_lists) > 1 else {}
 
         raw_by_timestamp: Dict[float, float] = {}
         transition_by_timestamp: Dict[float, float] = {}
         visual_by_timestamp: Dict[float, float] = {}
         caption_by_timestamp: Dict[float, float] = {}
         frame_by_timestamp: Dict[float, Dict[str, Any]] = {}
+        vis_min = float(np.min(visual_relevance)) if len(visual_relevance) else 0.0
+        vis_span = max(1e-4, float(np.max(visual_relevance)) - vis_min) if len(visual_relevance) else 1e-4
+        max_rrf = max((float(res["fused_score"]) for res in fused.values()), default=0.0) if fused else 0.0
         for frame, visual in zip(frames, visual_relevance):
+            fid = str(frame.get("id"))
             ts = float(frame.get("timestamp", 0.0))
-            visual_by_timestamp[ts] = float(visual)
+            vis_val = float(visual)
+            visual_by_timestamp[ts] = vis_val
             caption_by_timestamp[ts] = float(caption_by_scene.get(str(frame.get("scene_id")), 0.0))
             transition_by_timestamp[ts] = float(frame.get("transition_energy", 0.0) or 0.0)
             frame_by_timestamp[ts] = frame
-        for result in fused.values():
-            item = result["item_data"]
-            ts = float(item.get("timestamp", 0.0))
-            raw_by_timestamp[ts] = max(raw_by_timestamp.get(ts, -1.0), float(result["fused_score"]))
+            if fused and max_rrf > 0.0 and fid in fused:
+                rrf_norm = float(fused[fid]["fused_score"]) / max_rrf
+                combined = 0.65 * vis_val + 0.35 * (vis_min + rrf_norm * vis_span)
+            else:
+                # Single-modality visual retrieval keeps raw cosine margin so
+                # boundary extraction does not suffer from rank-flattening.
+                combined = vis_val
+            raw_by_timestamp[ts] = max(raw_by_timestamp.get(ts, -1.0), combined)
         # Keep the proposal generator identical between profiles. Accurate
         # gets its extra signal from grounding/VLM verification; it must not discard a good Fast
         # proposal merely because a second-stage verifier is unavailable.
@@ -366,8 +771,15 @@ class HybridMomentSearchEngine:
         boundaries = [0.0, duration]
         for scene in scenes:
             boundaries.extend([float(scene.get("t_start", 0.0)), float(scene.get("t_end", duration))])
-        candidates = self.boundary_extractor.extract_multiscale_proposals(axis, display_timeline, raw_scores=raw_timeline,
-                                                                          transition_energy=transition_timeline, scene_boundaries=sorted(set(boundaries)))
+        candidates = self.boundary_extractor.extract_multiscale_proposals(
+            axis,
+            display_timeline,
+            raw_scores=raw_timeline,
+            transition_energy=transition_timeline,
+            scene_boundaries=sorted(set(boundaries)),
+            z_thresh=settings.BOUNDARY_Z_THRESHOLD,
+            min_peak_drop=settings.BOUNDARY_MIN_PEAK_DROP,
+        )
         if not candidates:
             warnings.append("no_candidates")
         # Snapshot the profile-independent retrieval result. Accurate may add

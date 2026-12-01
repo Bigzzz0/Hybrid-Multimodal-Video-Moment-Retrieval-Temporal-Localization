@@ -19,6 +19,8 @@ from app.db.schemas import (
     QWEN_VERIFICATION_V2_SCHEMA,
     VLM_CAPTION_ARTIFACT_SCHEMA,
     VLM_ARTIFACT_METADATA_SCHEMA,
+    D1_TRIAGE_V1_SCHEMA,
+    D1_TRIAGE_V2_SCHEMA,
 )
 
 class LanceDBManager:
@@ -76,6 +78,8 @@ class LanceDBManager:
         ensure_table("qwen_verifications_v2", QWEN_VERIFICATION_V2_SCHEMA)
         ensure_table("vlm_caption_artifacts_v1", VLM_CAPTION_ARTIFACT_SCHEMA)
         ensure_table("vlm_artifact_metadata_v1", VLM_ARTIFACT_METADATA_SCHEMA)
+        ensure_table("d1_triage_v1", D1_TRIAGE_V1_SCHEMA)
+        ensure_table("d1_triage_v2", D1_TRIAGE_V2_SCHEMA)
             
         # 4. Table: search_logs
         ensure_table("search_logs", SEARCH_LOG_SCHEMA)

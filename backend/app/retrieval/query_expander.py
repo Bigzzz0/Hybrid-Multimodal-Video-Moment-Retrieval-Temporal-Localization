@@ -103,15 +103,57 @@ class VisualQueryDecomposer:
             "ชี้": {"visual": ["pointing with finger", "indicating", "hand pointing"]},
             "หัน": {"visual": ["turning head", "glancing", "looking towards", "rotating"]},
             "เดิน": {"visual": ["walking", "walk", "stepping", "pedestrian movement", "moving forward"]},
+            "กำลังเดิน": {"visual": ["walking", "pedestrian walking", "person walking"]},
+            "เดินผ่าน": {"visual": ["walking past", "pedestrian walking past", "person walking"]},
+            "เดินวน": {"visual": ["loitering", "pacing back and forth", "suspicious person lingering"]},
             "ก้าว": {"visual": ["stepping", "taking steps", "walking"]},
             "วิ่ง": {"visual": ["running", "jogging", "sprint", "fast movement"]},
             # Vehicle motion is distinct from a person running. Keep these
             # phrases explicit so visual retrieval and the Qwen verifier do
             # not interpret รถยนต์วิ่งผ่าน as human running.
             "วิ่งผ่าน": {"visual": ["car driving past", "vehicle passing", "car moving along road"]},
+            "รถยนต์วิ่งผ่าน": {"visual": ["car driving past", "vehicle driving on road", "automobile passing"]},
+            "รถยนต์แล่นผ่าน": {"visual": ["car driving past", "automobile driving by", "vehicle moving"]},
+            "รถยนต์ขับผ่าน": {"visual": ["car driving past", "car moving along road"]},
+            "รถยนต์วิ่ง": {"visual": ["car driving", "vehicle moving on road", "automobile driving"]},
+            "รถวิ่ง": {"visual": ["car moving", "vehicle driving on road", "automobile moving"]},
+            "ขับผ่าน": {"visual": ["driving past", "car driving on road"]},
+            "แล่นผ่าน": {"visual": ["driving past", "automobile moving along road"]},
+            "แล่น": {"visual": ["driving", "car cruising on road"]},
+            "สอน": {"visual": ["teaching", "lecturing in front of classroom", "instructor speaking"]},
+            "ยืนสอน": {"visual": ["standing and lecturing", "teacher standing in front of classroom"]},
+            "นั่งเรียน": {"visual": ["students sitting at classroom desks", "pupils attending class"]},
+            "เรียน": {"visual": ["studying in classroom", "attending lecture"]},
+            "น่าสงสัย": {"visual": ["suspicious person loitering", "unusual lingering behavior", "peering"]},
+            "ผิดปกติ": {"visual": ["unusual suspicious activity", "anomaly", "erratic behavior"]},
+            "แอบดู": {"visual": ["peering closely", "looking into doorway or window", "looking into car", "suspicious person inspecting"]},
+            "แอบส่อง": {"visual": ["peering closely", "peering into classroom doorway or window", "looking into car", "suspicious person inspecting"]},
+            "บุกรุก": {"visual": ["intrusion", "trespassing", "unauthorized entry"]},
+            "ทะเลาะ": {"visual": ["fighting", "confrontation", "argument"]},
+            "ชกต่อย": {"visual": ["fighting", "physical altercation", "assault"]},
+            "อุบัติเหตุ": {"visual": ["traffic accident", "collision", "crash"]},
+            "รถชน": {"visual": ["car crash", "traffic collision", "accident"]},
             "กระโดด": {"visual": ["jumping", "leaping", "hop", "in mid-air"]},
             "ล้ม": {"visual": ["falling down", "tripping", "collapsing to ground"]},
             "หกล้ม": {"visual": ["falling down", "tripping over", "sprawling on floor"]},
+            # University Hallway Anomaly & Suspicious Action Phrases
+            "ก้มเก็บของ": {"visual": ["person bending down to pick up item from floor", "crouching down in hallway", "stooping to floor"]},
+            "นั่งยอง": {"visual": ["person crouching down", "squatting on hallway floor", "kneeling near floor"]},
+            "รื้อกระเป๋า": {"visual": ["person rummaging through bag", "searching inside backpack", "tampering with bag"]},
+            "วางกระเป๋าทิ้งไว้": {"visual": ["unattended backpack left on hallway floor", "person placing bag and walking away", "abandoned bag"]},
+            "ลืมกระเป๋า": {"visual": ["unattended bag left behind", "abandoned backpack in corridor", "bag alone on floor"]},
+            "จับลูกบิด": {"visual": ["person trying door handle", "testing locked doorway", "touching doorknob in hallway"]},
+            "งัดตู้": {"visual": ["person tampering with locker", "prying open cabinet", "forcing locker door"]},
+            "ล็อกเกอร์": {"visual": ["hallway locker", "student lockers", "person inspecting locker"]},
+            "ชะโงกมอง": {"visual": ["person leaning forward peering around corner", "peeking through doorway or window"]},
+            "หลบหลังเสา": {"visual": ["person hiding behind pillar", "concealing body behind column", "evasive person peeking"]},
+            "หลบมุม": {"visual": ["person ducking behind corner", "hiding around hallway corner", "evasive movement"]},
+            "หอบอุปกรณ์": {"visual": ["person carrying bulky equipment", "hauling electronics or monitor down hallway"]},
+            "เป็นลม": {"visual": ["person collapsing on hallway floor", "person fainting and lying motionless on ground"]},
+            "นอนบนพื้น": {"visual": ["person lying motionless on floor", "collapsed person on hallway ground"]},
+            "ผลักกัน": {"visual": ["two people shoving each other", "physical confrontation pushing in hallway"]},
+            "ขว้างของ": {"visual": ["person throwing object in hallway", "vandalism hurling item"]},
+            "เตะประตู": {"visual": ["person kicking hallway door", "vandalism kicking locker or door"]},
 
             # Object Manipulation & Tool Interactions
             "หยิบ": {"visual": ["picking up", "grabbing", "taking", "reaching for object", "hand holding"]},
@@ -135,10 +177,30 @@ class VisualQueryDecomposer:
             "เช็ด": {"visual": ["wiping with cloth", "cleaning surface", "polishing"]},
             "กวาด": {"visual": ["sweeping with broom", "cleaning floor"]},
 
-            # Transport & Vehicles
+            # Transport, Vehicles & CCTV Locations
             "รถ": {"visual": ["car", "automobile", "vehicle", "street", "road traffic"]},
             "รถยนต์": {"visual": ["car", "automobile", "sedan", "vehicle"]},
+            "รถกระบะ": {"visual": ["pickup truck", "white pickup truck", "utility truck"]},
+            "รถบรรทุก": {"visual": ["truck", "lorry", "freight truck", "heavy vehicle"]},
+            "รถตู้": {"visual": ["van", "minivan", "delivery van"]},
+            "รถบัส": {"visual": ["bus", "transit bus", "coach"]},
+            "รถเมล์": {"visual": ["bus", "public bus"]},
+            "ปั่นจักรยาน": {"visual": ["cyclist riding bicycle", "bicycle rider on street", "bicyclist"]},
+            "ขี่จักรยาน": {"visual": ["cyclist riding bicycle", "person riding bike on street"]},
+            "ปั่น": {"visual": ["riding bicycle", "cycling", "pedaling"]},
+            "ขี่": {"visual": ["riding", "cycling", "riding motorcycle"]},
+            "ขับ": {"visual": ["driving", "moving along road"]},
             "ถนน": {"visual": ["road", "street", "highway", "roadway"]},
+            "บนถนน": {"visual": ["on street", "on roadway", "road"]},
+            "ริมถนน": {"visual": ["sidewalk along street", "roadside", "curb"]},
+            "ทางเท้า": {"visual": ["sidewalk", "pedestrian walkway", "pavement"]},
+            "ห้องเรียน": {"visual": ["classroom", "school lecture room", "students at desks"]},
+            "หน้าห้อง": {"visual": ["standing in front of classroom", "near blackboard"]},
+            "หน้าชั้น": {"visual": ["front of classroom", "chalkboard podium"]},
+            "ลานจอดรถ": {"visual": ["parking lot", "car park", "parked vehicles"]},
+            "โกดัง": {"visual": ["warehouse", "storage pallets", "industrial bay"]},
+            "คลังสินค้า": {"visual": ["warehouse", "storage pallets", "forklift"]},
+            "ร่ม": {"visual": ["umbrella", "holding umbrella", "person carrying umbrella"]},
             "มอเตอร์ไซค์": {"visual": ["motorcycle", "motorbike", "scooter", "two-wheeler"]},
             "จักรยานยนต์": {"visual": ["motorcycle", "motorbike", "scooter"]},
             "จักรยาน": {"visual": ["bicycle", "bike", "cycling", "cyclist"]},
@@ -189,30 +251,42 @@ class VisualQueryDecomposer:
         english_translations: List[str] = []
         action_cues: List[str] = []
 
-        # 2. Longest-Match Substring Matching
+        # 2. Longest-Match Substring Matching with span masking so longer
+        # compound phrases (e.g. 'วิ่งผ่าน', 'ปั่นจักรยาน') do not get polluted
+        # by shorter inner substrings ('วิ่ง', 'รถ'). Preserve query order.
         sorted_keys = sorted(self.concept_dict.keys(), key=lambda x: len(x), reverse=True)
         matched_keys = []
+        matched_spans: List[Tuple[int, int, List[str]]] = []
+        masked_q = q_low
 
         for key in sorted_keys:
-            if key in q_low:
+            start = masked_q.find(key)
+            if start != -1:
                 matched_keys.append(key)
                 mapped = self.concept_dict[key]
                 v_terms = mapped.get("visual", [])
-                
+                matched_spans.append((start, start + len(key), v_terms))
                 for term in v_terms:
                     add_cue(term)
-                if v_terms:
-                    english_translations.append(v_terms[0])
-                    # If it has action verbs, append to action cues
-                    if any(act in v_terms[0] for act in ["ing", "turn", "walk", "run", "drink", "eat", "sit", "stand", "hold"]):
-                        action_cues.append(v_terms[0])
+                # Mask only matched Thai substrings so inner tokens don't double-fire.
+                if re.search(r"[\u0e00-\u0e7f]", key):
+                    masked_q = masked_q[:start] + (" " * len(key)) + masked_q[start + len(key):]
 
-        # 3. Construct Bilingual Visual Representation
+        matched_spans.sort(key=lambda item: item[0])
+        english_translations: List[str] = []
+        for _, _, v_terms in matched_spans:
+            if v_terms:
+                english_translations.append(v_terms[0])
+                if any(act in v_terms[0] for act in ["ing", "turn", "walk", "run", "drink", "eat", "sit", "stand", "hold", "rid", "driv", "lectur"]):
+                    action_cues.append(v_terms[0])
+
+        # 3. Construct Clean English & Bilingual Visual Representations
         unique_en = []
         for en in english_translations:
             if en not in unique_en:
                 unique_en.append(en)
 
+        english_visual_str = " ".join(unique_en[:8]).strip()
         if unique_en:
             bilingual_suffix = " ".join(unique_en[:5])
             expanded_str = f"{q_clean} {bilingual_suffix}"
@@ -224,22 +298,31 @@ class VisualQueryDecomposer:
             "matched_concepts": matched_keys,
             "visual_keywords": visual_cues,
             "action_keywords": action_cues,
+            "english_visual_str": english_visual_str,
             "expanded_search_str": expanded_str
         }
 
     def get_query_variants(self, query: str) -> List[Tuple[str, float]]:
-        """Return deterministic original/bilingual/action variants.
+        """Return deterministic visual query variants for SigLIP 2.
 
-        The original query is always retained so multilingual SigLIP receives
-        the user's exact wording. Missing variants are omitted and remaining
-        weights are normalized in their stable order.
+        Thai queries are routed primarily through their clean English visual
+        translation while retaining bilingual and original Thai cues so cross-lingual
+        retrieval matches English-trained SigLIP 2 performance without breaking
+        the 0.60 primary weight contract.
         """
         expanded = self.expand_query(query)
         original = expanded["original_query"]
         bilingual = expanded["expanded_search_str"]
+        english_visual = expanded.get("english_visual_str", "")
         actions = expanded.get("action_keywords", [])
         action_variant = "visual action: " + " ".join(actions[:6]) if actions else ""
-        candidates = [(original, 0.60), (bilingual, 0.25), (action_variant, 0.15)]
+
+        has_thai = bool(re.search(r"[\u0e00-\u0e7f]", original))
+        if has_thai and english_visual:
+            candidates = [(english_visual, 0.60), (bilingual, 0.25), (original, 0.15)]
+        else:
+            candidates = [(original, 0.60), (bilingual, 0.25), (action_variant, 0.15)]
+
         seen: Set[str] = set()
         available: List[Tuple[str, float]] = []
         for text, weight in candidates:

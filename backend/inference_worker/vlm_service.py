@@ -33,6 +33,8 @@ class VariantVLMService:
         self.adapter: Any = None
         self.server_process: Any = None
         self.server_port: int = 0
+        self._server_log_handle: Any = None
+        self._server_log_path: str = ""
         self.loaded = False
 
     @property
@@ -98,19 +100,71 @@ class VariantVLMService:
                 raise VLMBackendError(f"VISE adapter could not be loaded: {exc}") from exc
         self.loaded = True
 
+    def _resolve_gguf_path(self, filename: str) -> str:
+        """Resolve a GGUF/mmproj file from VLM_GGUF_DIR, local models/, or HuggingFace cache."""
+        if not filename:
+            raise VLMBackendError(f"Empty GGUF filename configured for {self.variant.backend}")
+        candidates = []
+        if settings.VLM_GGUF_DIR:
+            candidates.append(os.path.join(settings.VLM_GGUF_DIR, filename))
+        candidates.extend([
+            str(settings.BASE_DIR.parent / "models" / self.variant.backend / filename),
+            str(settings.BASE_DIR / "models" / self.variant.backend / filename),
+        ])
+        for candidate in candidates:
+            if candidate and os.path.exists(candidate):
+                return candidate
+        try:
+            from huggingface_hub import hf_hub_download
+            token = settings.HF_TOKEN or None
+            try:
+                return hf_hub_download(
+                    repo_id=self.variant.model_id,
+                    filename=filename,
+                    revision=self.variant.revision or None,
+                    local_files_only=True,
+                    token=token,
+                )
+            except Exception:
+                return hf_hub_download(
+                    repo_id=self.variant.model_id,
+                    filename=filename,
+                    revision=self.variant.revision or None,
+                    local_files_only=False,
+                    token=token,
+                )
+        except Exception as exc:
+            raise VLMBackendError(
+                f"GGUF/mmproj file '{filename}' could not be located for {self.variant.backend}: {exc}"
+            ) from exc
+
+    def _tail_server_log(self, max_chars: int = 800) -> str:
+        if not self._server_log_path or not os.path.exists(self._server_log_path):
+            return ""
+        try:
+            with open(self._server_log_path, "r", encoding="utf-8", errors="replace") as fh:
+                content = fh.read()
+            return content[-max_chars:].strip()
+        except Exception:
+            return ""
+
     def _load_llama_server(self) -> None:
         executable = settings.LLAMA_CPP_PATH
-        model_dir = settings.VLM_GGUF_DIR
-        if not executable or not model_dir:
+        if not executable or not os.path.exists(executable):
+            # Support llama-server.exe sitting beside configured llama.exe if present
+            if executable and os.path.basename(executable).lower() in {"llama.exe", "llama"}:
+                alt = os.path.join(os.path.dirname(executable), "llama-server.exe")
+                if os.path.exists(alt):
+                    executable = alt
+        if not executable or not os.path.exists(executable):
             raise VLMBackendError(
-                "llama.cpp backend is configured but LLAMA_CPP_PATH and VLM_GGUF_DIR are not set"
+                f"llama.cpp executable not found at LLAMA_CPP_PATH='{settings.LLAMA_CPP_PATH}'"
             )
-        model_path = os.path.join(model_dir, self.variant.model_file)
-        mmproj_path = os.path.join(model_dir, self.variant.mmproj_file)
-        if not os.path.exists(executable) or not os.path.exists(model_path) or not os.path.exists(mmproj_path):
-            raise VLMBackendError(f"GGUF/mmproj files are missing for {self.variant.backend}")
-        port = 18100 + list(("caprl_qwen3vl_4b_q4", "caprl_qwen3vl_4b_q6")).index(self.variant.backend)
+        model_path = self._resolve_gguf_path(self.variant.model_file)
+        mmproj_path = self._resolve_gguf_path(self.variant.mmproj_file)
+        port = int(getattr(self.variant, "server_port", 18100))
         self.server_port = port
+        ctx_size = int(getattr(settings, "VLM_LLAMA_CTX_SIZE", getattr(self.variant, "ctx_size", 6144)))
         # llama.cpp 0.4.x ships a single ``llama.exe`` dispatcher whose HTTP
         # server is the ``serve`` subcommand.  Older builds expose a separate
         # ``llama-server.exe`` binary.  Support both forms so a local Windows
@@ -120,25 +174,37 @@ class VariantVLMService:
         if executable_name in {"llama.exe", "llama"}:
             command.append("serve")
         command.extend([
-            "--model", model_path, "--mmproj", mmproj_path,
-            "--host", "127.0.0.1", "--port", str(port), "--n-gpu-layers", "99",
+            "--model", model_path,
+            "--mmproj", mmproj_path,
+            "--host", "127.0.0.1",
+            "--port", str(port),
+            "--n-gpu-layers", "99",
+            "--ctx-size", str(ctx_size),
+            "--parallel", "1",
         ])
+        log_dir = settings.DATA_DIR / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        self._server_log_path = str(log_dir / f"llama_{self.variant.backend}.log")
+        self._server_log_handle = open(self._server_log_path, "w", encoding="utf-8", errors="replace")
         self.server_process = subprocess.Popen(
             command,
             cwd=os.path.dirname(executable) or None,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=self._server_log_handle,
+            stderr=self._server_log_handle,
         )
         # GGUF weights are memory-mapped and uploaded to the 5070 before the
         # health endpoint changes from 503 to 200.  Thirty seconds is too short
-        # on a cold Windows start, especially for the Q6 file.
+        # on a cold Windows start, especially for large GGUF files.
         deadline = time.perf_counter() + float(settings.Q6_STARTUP_TIMEOUT_SEC)
         last_error = ""
         try:
             import httpx
             while time.perf_counter() < deadline:
                 if self.server_process.poll() is not None:
-                    raise VLMBackendError("llama.cpp server exited during startup")
+                    tail = self._tail_server_log()
+                    raise VLMBackendError(
+                        f"llama.cpp server exited during startup (rc={self.server_process.returncode}): {tail}"
+                    )
                 try:
                     response = httpx.get(f"http://127.0.0.1:{port}/health", timeout=2.0)
                     if response.status_code == 200:
@@ -151,10 +217,12 @@ class VariantVLMService:
             self.unload()
             raise
         except Exception as exc:
+            tail = self._tail_server_log()
             self.unload()
-            raise VLMBackendError(f"llama.cpp server did not become ready: {last_error or exc}") from exc
+            raise VLMBackendError(f"llama.cpp server did not become ready: {last_error or exc} | {tail}") from exc
+        tail = self._tail_server_log()
         self.unload()
-        raise VLMBackendError(f"llama.cpp server did not become ready: {last_error or 'timeout'}")
+        raise VLMBackendError(f"llama.cpp server did not become ready: {last_error or 'timeout'} | {tail}")
 
     def unload(self) -> None:
         process = self.server_process
@@ -168,6 +236,12 @@ class VariantVLMService:
                     process.kill()
                 except Exception:
                     pass
+        if self._server_log_handle is not None:
+            try:
+                self._server_log_handle.close()
+            except Exception:
+                pass
+            self._server_log_handle = None
         self.model = None
         self.processor = None
         self.adapter = None
@@ -219,7 +293,7 @@ class VariantVLMService:
                 data["summary"] = json.loads('"' + summary.group(1) + '"')
             except json.JSONDecodeError:
                 data["summary"] = summary.group(1).strip()
-        for key in ("objects", "attributes", "actions", "relations", "temporal_events", "uncertainty"):
+        for key in ("objects", "attributes", "actions", "relations", "temporal_events", "uncertainty", "action_tags"):
             match = re.search(rf'"{key}"\s*:\s*\[([\s\S]*?)(?:\]|$)', source, flags=re.IGNORECASE)
             if not match:
                 continue
@@ -231,6 +305,15 @@ class VariantVLMService:
                     values.append(item.group(1).strip())
             if values:
                 data[key] = values
+        conf_match = re.search(r'"confirmed_anomaly"\s*:\s*(true|false)', source, flags=re.IGNORECASE)
+        if conf_match:
+            data["confirmed_anomaly"] = conf_match.group(1).lower() == "true"
+        reason_match = re.search(r'"confirmation_reason"\s*:\s*"((?:\\.|[^"\\])*)', source, flags=re.IGNORECASE | re.DOTALL)
+        if reason_match:
+            try:
+                data["confirmation_reason"] = json.loads('"' + reason_match.group(1) + '"')
+            except json.JSONDecodeError:
+                data["confirmation_reason"] = reason_match.group(1).strip()
         return data
 
     @staticmethod
@@ -370,20 +453,36 @@ class VariantVLMService:
         return self.processor.batch_decode(trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0].strip()
 
     def caption(self, request: CaptionRequest) -> CaptionResponse:
-        prompt = request.prompt or (
-            "Analyze only visible visual content in these chronological frames. "
-            "Return exactly one compact JSON object with keys summary, objects, attributes, actions, relations, temporal_events, uncertainty. "
-            "Keep summary under 20 words and each array to at most 4 short items. Use empty arrays when absent. "
-            "Do not use markdown, OCR, subtitles, audio, names, identities, timestamps or face recognition."
-        )
+        expect_conf = bool(getattr(request, "expect_confirmation", False))
+        suspected = [str(t) for t in (getattr(request, "suspected_tags", None) or []) if t]
+        if request.prompt:
+            prompt = request.prompt
+        else:
+            prompt = (
+                "Analyze only visible visual content in these chronological frames. "
+                "Return exactly one compact JSON object with keys summary, objects, attributes, actions, relations, temporal_events, uncertainty"
+                + (", confirmed_anomaly, action_tags, confirmation_reason" if expect_conf else "")
+                + ". Keep summary under 20 words and each array to at most 4 short items. Use empty arrays when absent. "
+                "Do not use markdown, OCR, subtitles, audio, names, identities, timestamps or face recognition."
+            )
+        if expect_conf and "confirmed_anomaly" not in prompt:
+            tags_str = ", ".join(suspected) if suspected else "suspicious hallway behavior"
+            prompt += (
+                f" Also visually confirm or refute suspected hallway anomaly ({tags_str}): "
+                "include boolean confirmed_anomaly (false for benign routine actions like tying shoes, chatting, or mopping), "
+                "action_tags (array of matching snake_case tags), and concise confirmation_reason (under 20 words)."
+            )
         started = time.perf_counter()
         raw = self._generate(request, prompt, max(int(request.max_new_tokens), settings.VLM_CAPTION_MAX_NEW_TOKENS))
         data = self._extract_json(raw)
         json_repaired = False
         if not data:
+            repair_keys = "summary, objects, attributes, actions, relations, temporal_events, uncertainty"
+            if expect_conf:
+                repair_keys += ", confirmed_anomaly, action_tags, confirmation_reason"
             repair_raw = self._generate(
                 request,
-                "Return one compact valid JSON object only. Keys: summary, objects, attributes, actions, relations, temporal_events, uncertainty. "
+                f"Return one compact valid JSON object only. Keys: {repair_keys}. "
                 "Summary under 20 words, at most 4 short items per array, empty arrays when absent, no markdown or extra keys.",
                 min(settings.VLM_JSON_REPAIR_MAX_NEW_TOKENS, max(64, int(request.max_new_tokens))),
             )
@@ -394,6 +493,11 @@ class VariantVLMService:
             else:
                 data = self._extract_partial_caption(repair_raw) or self._extract_partial_caption(raw)
         meta = self.metadata()
+        raw_confirmed = data.get("confirmed_anomaly")
+        confirmed_val: bool | None = raw_confirmed if isinstance(raw_confirmed, bool) else None
+        raw_tags = data.get("action_tags")
+        parsed_tags = [str(x).strip() for x in raw_tags if str(x).strip()] if isinstance(raw_tags, list) else []
+        conf_reason = str(data.get("confirmation_reason") or data.get("reason") or "").strip()
         return CaptionResponse(
             text=raw,
             summary=str(data.get("summary", raw)),
@@ -404,6 +508,9 @@ class VariantVLMService:
             temporal_events=[str(x) for x in data.get("temporal_events", [])] if isinstance(data.get("temporal_events", []), list) else [],
             uncertainty=[str(x) for x in data.get("uncertainty", [])] if isinstance(data.get("uncertainty", []), list) else [],
             people_count=data.get("people_count") if isinstance(data.get("people_count"), int) else None,
+            confirmed_anomaly=confirmed_val,
+            action_tags=parsed_tags,
+            confirmation_reason=conf_reason,
             model_id=meta["model_id"], status="generated", **{k: meta[k] for k in ("vlm_backend", "model_revision", "quantization", "input_mode", "artifact_version")},
             inference_ms=round((time.perf_counter() - started) * 1000, 1),
             json_valid=bool(self._extract_json(raw) or data.get("summary")),

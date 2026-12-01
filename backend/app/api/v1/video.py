@@ -1,4 +1,6 @@
+import json
 import os
+import re
 import shutil
 import subprocess
 import urllib.parse
@@ -13,6 +15,14 @@ from app.db.schemas import VideoMetadata
 from app.utils.video_stream import range_requests_response
 
 router = APIRouter()
+
+_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def _validate_video_id(video_id: str) -> str:
+    if not video_id or not _VIDEO_ID_RE.match(video_id):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid video_id format.")
+    return video_id
 
 def _get_ffmpeg_bin() -> str:
     """Finds FFmpeg binary from PATH or fallback to imageio_ffmpeg bundled binary."""
@@ -245,6 +255,7 @@ async def delete_video(video_id: str):
     """
     Cascade deletes video metadata, visual embeddings, scene records, and physical files.
     """
+    _validate_video_id(video_id)
     tbl_videos = db_manager.get_table("videos")
     try:
         matches = tbl_videos.search().where(f"id = '{video_id}'").limit(1).to_list()
@@ -257,6 +268,16 @@ async def delete_video(video_id: str):
     video_record = matches[0]
     filename = str(video_record.get("filename", "video"))
     filepath = str(video_record.get("filepath", ""))
+
+    # 0. Cancel any in-progress Phase 2 caption/triage job to prevent race re-inserts
+    try:
+        from app.pipeline.ingestion_manager import ingestion_manager
+        if ingestion_manager.is_caption_job_running(video_id):
+            ingestion_manager.cancel_caption_job(video_id)
+        else:
+            ingestion_manager.cancelled_caption_jobs.add(str(video_id))
+    except Exception as e:
+        logger.warning(f"Notice cancelling caption job during delete for {video_id}: {e}")
 
     # 1. Delete from LanceDB tables
     tables_to_clean = [
@@ -272,6 +293,8 @@ async def delete_video(video_id: str):
         ("qwen_verifications_v2", f"video_id = '{video_id}'"),
         ("vlm_caption_artifacts_v1", f"video_id = '{video_id}'"),
         ("vlm_artifact_metadata_v1", f"video_id = '{video_id}'"),
+        ("d1_triage_v1", f"video_id = '{video_id}'"),
+        ("d1_triage_v2", f"video_id = '{video_id}'"),
     ]
 
     for tbl_name, filter_expr in tables_to_clean:
@@ -286,16 +309,17 @@ async def delete_video(video_id: str):
     except Exception as e:
         logger.warning(f"Notice while deleting index metadata: {e}")
 
-    # Clean up from EventService store (Anomaly screening)
-    try:
-        from app.gemma2.service import get_service
-        ev_service = get_service()
-        ev_service.store.delete("videos", video_id)
-        with ev_service.store.db() as conn:
-            conn.execute("DELETE FROM jobs WHERE video_id = ?", (video_id,))
-            conn.execute("DELETE FROM events WHERE video_id = ?", (video_id,))
-    except Exception as e:
-        logger.warning(f"Notice while deleting from EventService: {e}")
+    # Clean up from legacy EventService store only when gemma2 backend is enabled
+    if settings.RETRIEVAL_BACKEND == "gemma2":
+        try:
+            from app.gemma2.service import get_service
+            ev_service = get_service()
+            ev_service.store.delete("videos", video_id)
+            with ev_service.store.db() as conn:
+                conn.execute("DELETE FROM jobs WHERE video_id = ?", (video_id,))
+                conn.execute("DELETE FROM events WHERE video_id = ?", (video_id,))
+        except Exception as e:
+            logger.warning(f"Notice while deleting from EventService: {e}")
 
     # 2. Delete raw video file
     if filepath and os.path.exists(filepath):
@@ -345,5 +369,129 @@ async def delete_video(video_id: str):
         "status": "success",
         "message": f"Video '{filename}' and all associated indexed data removed successfully.",
         "deleted_id": video_id
+    }
+
+
+@router.get("/{video_id}/triage-alerts")
+async def get_video_triage_alerts(
+    video_id: str,
+    min_risk: float = Query(default=0.0, ge=0.0, le=1.0),
+    only_high_risk: bool = Query(default=False),
+    action_tag: Optional[str] = None,
+    confirmed_only: bool = False,
+):
+    """Return Stage 2 LiquidAI d1-3B + kinematics + VLM confirmation triage alerts for a video."""
+    _validate_video_id(video_id)
+    tbl_videos = db_manager.get_table("videos")
+    try:
+        matches = tbl_videos.search().where(f"id = '{video_id}'").limit(1).to_list()
+    except Exception:
+        matches = [r for r in tbl_videos.to_arrow().to_pylist() if r.get("id") == video_id]
+    if not matches:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found.")
+
+    triage_rows = []
+    for table_name in ("d1_triage_v2", "d1_triage_v1"):
+        try:
+            tbl_triage = db_manager.get_table(table_name)
+            try:
+                raw_rows = tbl_triage.search().where(f"video_id = '{video_id}'").limit(10000).to_list()
+            except Exception:
+                raw_rows = [r for r in tbl_triage.to_arrow().to_pylist() if str(r.get("video_id")) == video_id]
+            valid_rows = [
+                r for r in raw_rows
+                if str(r.get("scene_id") or "") and str(r.get("video_id") or "") == str(video_id)
+            ]
+            if valid_rows:
+                triage_rows = valid_rows
+                break
+        except Exception:
+            continue
+
+    from app.retrieval.vlm_artifacts import vlm_artifact_store
+    try:
+        cap_rows = vlm_artifact_store.caption_rows(
+            video_id, settings.CAPTION_PRIMARY_BACKEND, require_ready=False
+        )
+    except Exception:
+        cap_rows = []
+    cap_by_scene = {str(r.get("id")): str(r.get("caption", "") or "") for r in cap_rows}
+
+    def _safe_json(val, default):
+        if isinstance(val, (list, dict)):
+            return val
+        if not val:
+            return default
+        try:
+            parsed = json.loads(str(val))
+            return parsed if isinstance(parsed, type(default)) else default
+        except Exception:
+            return default
+
+    def _row_fused_risk(r: dict) -> float:
+        d1_val = float(r.get("d1_risk_score", 0.0) or 0.0)
+        fused = r.get("fused_risk_score")
+        if fused is None:
+            return d1_val
+        fused_val = float(fused)
+        return d1_val if (fused_val == 0.0 and d1_val > 0.0) else fused_val
+
+    risk_threshold = float(settings.D1_RISK_THRESHOLD)
+    min_risk_val = float(getattr(min_risk, "default", min_risk) or 0.0)
+    only_high_val = bool(getattr(only_high_risk, "default", only_high_risk))
+    effective_min = risk_threshold if only_high_val else min_risk_val
+
+    enriched = []
+    for r in triage_rows:
+        fused_risk = _row_fused_risk(r)
+        tags = _safe_json(r.get("action_tags_json"), [])
+        flags = _safe_json(r.get("flags_json"), {})
+        kinematics = _safe_json(r.get("kinematics_json"), {})
+        vlm_status = str(r.get("vlm_status") or "unverified")
+        vlm_confirmed = bool(r.get("vlm_confirmed", False))
+        vlm_reason = str(r.get("vlm_reason") or "")
+        behavior = str(r.get("behavior_label", "empty_corridor") or "empty_corridor")
+        enriched.append({
+            "scene_id": str(r.get("scene_id", "")),
+            "t_start": round(float(r.get("t_start", 0.0) or 0.0), 2),
+            "t_end": round(float(r.get("t_end", 0.0) or 0.0), 2),
+            "d1_risk_score": round(float(r.get("d1_risk_score", 0.0) or 0.0), 4),
+            "fused_risk_score": round(fused_risk, 4),
+            "person_prob": round(float(r.get("person_prob", 0.0) or 0.0), 4),
+            "vehicle_prob": round(float(r.get("vehicle_prob", 0.0) or 0.0), 4),
+            "behavior_label": behavior,
+            "primary_color": str(r.get("primary_color", "none") or "none"),
+            "caption_priority": str(r.get("caption_priority", "routine") or "routine"),
+            "action_tags": tags,
+            "flags": flags,
+            "kinematics": kinematics,
+            "vlm_status": vlm_status,
+            "vlm_confirmed": vlm_confirmed,
+            "vlm_reason": vlm_reason,
+            "caption_summary": cap_by_scene.get(str(r.get("scene_id", "")), ""),
+        })
+
+    high_risk_count = sum(1 for item in enriched if item["fused_risk_score"] >= risk_threshold)
+    filtered = [item for item in enriched if item["fused_risk_score"] >= effective_min]
+    if action_tag:
+        wanted = str(action_tag).strip().casefold()
+        filtered = [
+            item for item in filtered
+            if wanted in {str(t).casefold() for t in item["action_tags"]}
+            or item["behavior_label"].casefold() == wanted
+        ]
+    if confirmed_only:
+        filtered = [
+            item for item in filtered
+            if item["vlm_status"] == "confirmed" or item["vlm_confirmed"] is True
+        ]
+    filtered.sort(key=lambda item: (-item["fused_risk_score"], item["t_start"]))
+
+    return {
+        "video_id": video_id,
+        "risk_threshold": risk_threshold,
+        "total_scenes_triaged": len(triage_rows),
+        "high_risk_count": high_risk_count,
+        "alerts": filtered,
     }
 

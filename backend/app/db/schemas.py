@@ -233,6 +233,45 @@ VLM_ARTIFACT_METADATA_SCHEMA = pa.schema([
     pa.field("fallback_count", pa.int32()),
 ])
 
+D1_TRIAGE_V1_SCHEMA = pa.schema([
+    pa.field("id", pa.string()),
+    pa.field("video_id", pa.string()),
+    pa.field("scene_id", pa.string()),
+    pa.field("t_start", pa.float64()),
+    pa.field("t_end", pa.float64()),
+    pa.field("d1_risk_score", pa.float32()),
+    pa.field("person_prob", pa.float32()),
+    pa.field("vehicle_prob", pa.float32()),
+    pa.field("behavior_label", pa.string()),
+    pa.field("primary_color", pa.string()),
+    pa.field("caption_priority", pa.string()),
+    pa.field("model_id", pa.string()),
+    pa.field("created_at", pa.string()),
+])
+
+D1_TRIAGE_V2_SCHEMA = pa.schema([
+    pa.field("id", pa.string()),
+    pa.field("video_id", pa.string()),
+    pa.field("scene_id", pa.string()),
+    pa.field("t_start", pa.float64()),
+    pa.field("t_end", pa.float64()),
+    pa.field("d1_risk_score", pa.float32()),
+    pa.field("person_prob", pa.float32()),
+    pa.field("vehicle_prob", pa.float32()),
+    pa.field("behavior_label", pa.string()),
+    pa.field("primary_color", pa.string()),
+    pa.field("caption_priority", pa.string()),
+    pa.field("model_id", pa.string()),
+    pa.field("created_at", pa.string()),
+    pa.field("action_tags_json", pa.string()),
+    pa.field("flags_json", pa.string()),
+    pa.field("kinematics_json", pa.string()),
+    pa.field("fused_risk_score", pa.float32()),
+    pa.field("vlm_status", pa.string()),
+    pa.field("vlm_confirmed", pa.bool_()),
+    pa.field("vlm_reason", pa.string()),
+])
+
 # ======================= Pydantic Models for REST API =======================
 
 class VideoMetadata(BaseModel):

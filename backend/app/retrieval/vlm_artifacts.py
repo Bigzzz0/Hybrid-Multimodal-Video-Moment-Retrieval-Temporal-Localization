@@ -120,6 +120,9 @@ class VLMArtifactStore:
             "relations": list(getattr(response, "relations", []) or []),
             "temporal_events": list(getattr(response, "temporal_events", []) or []),
             "uncertainty": list(getattr(response, "uncertainty", []) or []),
+            "confirmed_anomaly": getattr(response, "confirmed_anomaly", None),
+            "action_tags": list(getattr(response, "action_tags", []) or []),
+            "confirmation_reason": str(getattr(response, "confirmation_reason", "") or ""),
         }
         now = _now()
         cls._add(table, {
@@ -161,18 +164,24 @@ class VLMArtifactStore:
         if not selected_version:
             selected_version = settings.VLM_ARTIFACT_VERSION
         fallback_backend = str(settings.CAPTION_FALLBACK_BACKEND or "").strip()
+        fallback_model_id = ""
+        if fallback_backend:
+            try:
+                fallback_model_id = get_variant(fallback_backend).model_id
+            except ValueError:
+                fallback_model_id = settings.QWEN_VL_MODEL_ID
         rows = cls._rows("vlm_caption_artifacts_v1", f"video_id = '{video_id}'", 200000)
         output = []
         for row in rows:
             row_backend = str(row.get("vlm_backend", ""))
-            allowed = {variant.backend}
+            allowed = {variant.backend, "d1_triage_v1"}
             if fallback_backend and fallback_backend != variant.backend:
                 allowed.add(fallback_backend)
             if row_backend not in allowed or row.get("artifact_version") != selected_version or row.get("status") != "ready":
                 continue
-            if row_backend == variant.backend and row.get("model_revision") != variant.revision:
+            if row_backend == variant.backend and row.get("model_revision") != variant.revision and row.get("model_id") != settings.D1_MODEL_ID:
                 continue
-            if fallback_backend and row_backend == fallback_backend and row.get("model_id") != settings.QWEN_VL_MODEL_ID:
+            if fallback_backend and row_backend == fallback_backend and fallback_model_id and row.get("model_id") != fallback_model_id:
                 continue
             output.append({
                 "id": str(row.get("source_id", row.get("id", ""))),
@@ -183,6 +192,7 @@ class VLMArtifactStore:
                 "t_start": float(row.get("t_start", 0.0) or 0.0),
                 "t_end": float(row.get("t_end", 0.0) or 0.0),
                 "vlm_backend": row_backend,
+                "structured_json": str(row.get("structured_json", "") or ""),
             })
         return output
 

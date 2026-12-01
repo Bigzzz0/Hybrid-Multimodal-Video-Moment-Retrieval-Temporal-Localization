@@ -48,12 +48,17 @@ class ConnectionManager:
         stage_details: Dict[str, Any] = None
     ):
         """Thread-safe update of progress state and broadcasting."""
+        prev = self.progress_cache.get(video_id) or {}
+        phase1_ready = bool(prev.get("phase1_ready", False)) or (
+            phase == "phase1" and (stage == "complete" or progress_percent >= 100)
+        )
         data = {
             "video_id": video_id,
             "progress": progress_percent,
             "message": message,
             "stage": stage,
             "phase": phase,
+            "phase1_ready": phase1_ready,
             "details": stage_details or {}
         }
         self.progress_cache[video_id] = data
@@ -76,6 +81,7 @@ class ConnectionManager:
             "message": "Initializing...",
             "stage": "decoding",
             "phase": "phase1",
+            "phase1_ready": False,
             "details": {}
         })
 

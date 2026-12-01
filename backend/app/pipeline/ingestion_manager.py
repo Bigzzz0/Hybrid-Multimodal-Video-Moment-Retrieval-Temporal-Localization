@@ -32,6 +32,7 @@ class ProgressiveIngestionManager:
         self.dense_captioner = QwenVLDenseCaptioner()
         self.cancelled_caption_jobs: set[str] = set()
         self.active_caption_jobs: set[str] = set()
+        self._last_yolo_kinematic_events: list[dict[str, Any]] = []
 
     def is_caption_job_running(self, video_id: str) -> bool:
         """Check whether a caption generation thread is actively running for this video."""
@@ -131,14 +132,31 @@ class ProgressiveIngestionManager:
             )
             progress_callback(video_id, master_pct, msg, "scene_detect", metrics)
 
-        scenes = self.scene_detector.detect_scenes(
-            video_path,
-            on_progress=on_scene_detect_progress,
-            resolution=formatted_res,
-            fps=fps,
-            duration_sec=duration,
-            total_frames=total_frames,
-        )
+        yolo_anchor_timestamps: list[float] = []
+        self._last_yolo_kinematic_events = []
+        scenes = []
+        if settings.ENABLE_YOLO_TRACK_INGESTION and settings.INFERENCE_WORKER_ENABLED and duration > 0:
+            try:
+                scenes, yolo_anchor_timestamps = self._detect_scenes_with_yolo_chunks(
+                    video_id=video_id,
+                    video_path=video_path,
+                    duration=duration,
+                    progress_callback=progress_callback,
+                )
+            except Exception as exc:
+                logger.warning(f"YOLO chunked scene detection fallback to AdaptiveSceneDetector: {exc}")
+                scenes = []
+                yolo_anchor_timestamps = []
+
+        if not scenes:
+            scenes = self.scene_detector.detect_scenes(
+                video_path,
+                on_progress=on_scene_detect_progress,
+                resolution=formatted_res,
+                fps=fps,
+                duration_sec=duration,
+                total_frames=total_frames,
+            )
 
         if progress_callback:
             progress_callback(
@@ -156,32 +174,81 @@ class ProgressiveIngestionManager:
         frame_records = []
         all_sampled_images = []
         all_sampled_meta = []
+        kinematics_by_scene: Dict[str, Dict[str, Any]] = {}
         total_scenes = max(1, len(scenes))
 
         for s_idx, (t_start, t_end) in enumerate(scenes):
             scene_id = str(uuid.uuid4())
             scene_duration = t_end - t_start
-            
+            scene_kin_events = [
+                ev
+                for ev in self._last_yolo_kinematic_events
+                if float(ev.get("t_end", 0.0)) >= float(t_start)
+                and float(ev.get("t_start", 0.0)) <= float(t_end)
+            ]
+            peak_timestamps = sorted(
+                {
+                    round(float(ev["peak_timestamp"]), 3)
+                    for ev in scene_kin_events
+                    if float(t_start) <= float(ev.get("peak_timestamp", -1.0)) <= float(t_end)
+                }
+            )
+            kinematics_by_scene[scene_id] = {
+                "events": scene_kin_events,
+                "peak_timestamps": peak_timestamps,
+                "summary": self._summarize_scene_kinematics(scene_kin_events),
+            }
+
             # Keep scene boundaries and a strict <=1s visual gap. Static scenes
             # may later be compacted, but boundary/transition frames remain.
             sample_count = max(1, int(np.ceil(scene_duration / 1.0)) + 1)
             if scene_duration > 1.5:
                 sample_count = max(3, sample_count)
             sample_count = min(settings.MAX_FRAMES_PER_SCENE, sample_count)
-            sample_timestamps = np.linspace(float(t_start), float(t_end), sample_count).tolist()
+            base_timestamps = np.linspace(float(t_start), float(t_end), sample_count).tolist()
+            # Merge mandatory YOLO track_event, kinematic peaks & <=4s heartbeat timestamps inside this scene.
+            scene_yolo_ts = [ts for ts in yolo_anchor_timestamps if float(t_start) <= ts <= float(t_end)]
+            if scene_yolo_ts or peak_timestamps:
+                cap = max(sample_count, int(settings.MAX_FRAMES_PER_SCENE))
+                mandatory_ts = {round(float(t_start), 3), round(float(t_end), 3)}
+                if scene_duration > 1.5:
+                    mandatory_ts.add(round(float((t_start + t_end) / 2.0), 3))
+                mandatory_ts.update(peak_timestamps)
+                all_candidates = sorted(
+                    {round(float(x), 3) for x in [*base_timestamps, *scene_yolo_ts, *peak_timestamps]}
+                )
+                if len(all_candidates) <= cap:
+                    sample_timestamps = all_candidates
+                else:
+                    optional_ts = [x for x in all_candidates if x not in mandatory_ts]
+                    slots = max(0, cap - len(mandatory_ts))
+                    if slots > 0 and optional_ts:
+                        if len(optional_ts) > slots:
+                            pick_idx = np.linspace(0, len(optional_ts) - 1, slots).round().astype(int).tolist()
+                            kept_optional = [optional_ts[idx] for idx in sorted(set(pick_idx))]
+                        else:
+                            kept_optional = optional_ts
+                    else:
+                        kept_optional = []
+                    sample_timestamps = sorted(mandatory_ts.union(kept_optional))
+            else:
+                sample_timestamps = base_timestamps
             sample_frame_indices = [int(ts * fps) for ts in sample_timestamps]
 
             raw_frames = decoder.get_batch_frames(sample_frame_indices)
             filtered_frames, filtered_ts = self.keyframe_filter.filter_keyframes(raw_frames, sample_timestamps)
 
             # SSIM filtering is allowed to remove redundant frames, but it must
-            # never remove the temporal anchors required by the v2 contract.
-            # Keep scene start/end for every scene and add the midpoint for
-            # scenes longer than 1.5 seconds.  This preserves boundaries even
-            # when a scene is visually static.
+            # never remove the temporal anchors required by the v2 contract or
+            # kinematic peak frames detected by 4 FPS ByteTrack.
             mandatory_indices = [0, len(raw_frames) - 1]
             if scene_duration > 1.5:
                 mandatory_indices.insert(1, len(raw_frames) // 2)
+            if peak_timestamps:
+                peak_set = set(peak_timestamps)
+                for idx_ts, ts_val in enumerate(sample_timestamps):
+                    if round(float(ts_val), 3) in peak_set and idx_ts not in mandatory_indices:
+                        mandatory_indices.append(idx_ts)
             kept_timestamps = {round(float(ts), 6) for ts in filtered_ts}
             for mandatory_index in mandatory_indices:
                 if not (0 <= mandatory_index < len(raw_frames)):
@@ -242,6 +309,20 @@ class ProgressiveIngestionManager:
                     }
                 )
 
+        # Persist immutable Phase 1 -> Phase 2 kinematics handoff file.
+        try:
+            kinematics_path = video_keyframe_dir / "kinematics.json"
+            tmp_path = video_keyframe_dir / "kinematics.json.tmp"
+            payload = {
+                "version": "v1",
+                "video_id": str(video_id),
+                "scenes": kinematics_by_scene,
+            }
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(str(tmp_path), str(kinematics_path))
+        except Exception as kin_exc:
+            logger.warning(f"Failed to write kinematics.json for {video_id}: {kin_exc}")
+
         # 4. SigLIP 2 Visual Embedding
         def siglip_sub_progress(macro_pct, msg, stg, details):
             if progress_callback:
@@ -251,13 +332,25 @@ class ProgressiveIngestionManager:
             try:
                 from app.inference.client import inference_client
                 from app.inference.contracts import EmbedImagesRequest
-                embeddings_response = inference_client.embed_images(EmbedImagesRequest(
-                    frame_paths=[str(meta["frame_path"]) for meta in all_sampled_meta],
-                    batch_size=16,
-                ))
-                embeddings = embeddings_response.embeddings
-                if progress_callback:
-                    progress_callback(video_id, 94, f"SigLIP 2 worker embedded {len(embeddings)}/{len(all_sampled_meta)} frames", "siglip2_embedding", {"sub_percent": 100})
+                all_paths = [str(meta["frame_path"]) for meta in all_sampled_meta]
+                embeddings = []
+                embed_chunk_limit = 64
+                for start_idx in range(0, len(all_paths), embed_chunk_limit):
+                    batch_paths = all_paths[start_idx : start_idx + embed_chunk_limit]
+                    embeddings_response = inference_client.embed_images(
+                        EmbedImagesRequest(frame_paths=batch_paths, batch_size=16)
+                    )
+                    embeddings.extend(embeddings_response.embeddings)
+                    if progress_callback and all_paths:
+                        done_cnt = min(len(all_paths), start_idx + len(batch_paths))
+                        pct = 65 + int((done_cnt / len(all_paths)) * 29)
+                        progress_callback(
+                            video_id,
+                            pct,
+                            f"SigLIP 2 worker embedded {done_cnt}/{len(all_paths)} frames",
+                            "siglip2_embedding",
+                            {"sub_percent": int((done_cnt / len(all_paths)) * 100)},
+                        )
             except Exception as exc:
                 logger.warning(f"SigLIP worker embedding fallback to local encoder: {exc}")
                 embeddings = self.visual_encoder.encode_images(all_sampled_images, batch_size=16, progress_callback=siglip_sub_progress)
@@ -342,6 +435,313 @@ class ProgressiveIngestionManager:
                 {"duration_sec": duration, "keyframes": len(frame_records)}
             )
         logger.info(f"Phase 1 Visual Ingestion Complete for {video_id}.")
+
+    @staticmethod
+    def _summarize_scene_kinematics(events: list[dict[str, Any]]) -> Dict[str, Any]:
+        """Build neutral numeric kinematic telemetry for d1-3B context (no biased label words)."""
+        if not events:
+            return {}
+        track_ids = sorted({int(ev.get("track_id", -1)) for ev in events if int(ev.get("track_id", -1)) >= 0})
+        summary: Dict[str, Any] = {
+            "event_count": len(events),
+            "tracked_actors": len(track_ids),
+        }
+        max_speed = 0.0
+        max_dwell = 0.0
+        max_tortuosity = 0.0
+        min_rel_h = 1.0
+        max_bag_alone = 0.0
+        max_hold = 0.0
+        for ev in events:
+            metrics = ev.get("metrics") or {}
+            if not isinstance(metrics, dict):
+                continue
+            spd = metrics.get("peak_speed_bh_sec", metrics.get("speed_bh_per_sec"))
+            if spd is not None:
+                max_speed = max(max_speed, float(spd))
+            if "dwell_sec" in metrics:
+                max_dwell = max(max_dwell, float(metrics["dwell_sec"]))
+            ratio = metrics.get("pacing_ratio", metrics.get("path_ratio"))
+            if ratio is not None:
+                max_tortuosity = max(max_tortuosity, float(ratio))
+            if "min_rel_height" in metrics:
+                min_rel_h = min(min_rel_h, float(metrics["min_rel_height"]))
+            if "unattended_sec" in metrics:
+                max_bag_alone = max(max_bag_alone, float(metrics["unattended_sec"]))
+            if "hold_sec" in metrics:
+                max_hold = max(max_hold, float(metrics["hold_sec"]))
+        if max_speed > 0.0:
+            summary["max_norm_speed"] = round(max_speed, 2)
+        if max_dwell > 0.0:
+            summary["max_dwell_sec"] = round(max_dwell, 1)
+        if max_tortuosity > 0.0:
+            summary["max_pacing_ratio"] = round(max_tortuosity, 2)
+        if min_rel_h < 1.0:
+            summary["min_rel_height"] = round(min_rel_h, 2)
+        if max_bag_alone > 0.0:
+            summary["unattended_bag_sec"] = round(max_bag_alone, 1)
+        if max_hold > 0.0:
+            summary["low_posture_hold_sec"] = round(max_hold, 1)
+        return summary
+
+    @staticmethod
+    def _load_video_kinematics(video_id: str) -> Dict[str, Dict[str, Any]]:
+        """Load immutable Phase 1 kinematics handoff JSON if present."""
+        kin_path = settings.KEYFRAMES_DIR / str(video_id) / "kinematics.json"
+        if not kin_path.exists():
+            return {}
+        try:
+            data = json.loads(kin_path.read_text(encoding="utf-8"))
+            scenes_map = data.get("scenes") if isinstance(data, dict) else None
+            return scenes_map if isinstance(scenes_map, dict) else {}
+        except Exception as exc:
+            logger.warning(f"Failed to load kinematics.json for {video_id}: {exc}")
+            return {}
+
+    @staticmethod
+    def _effective_triage_risk(triage: Any) -> float:
+        """Read fused_risk_score with backward-compatible fallback to d1_risk_score."""
+        if triage is None:
+            return 1.0
+        fused = getattr(triage, "fused_risk_score", None)
+        d1_risk = float(getattr(triage, "d1_risk_score", 0.0) or 0.0)
+        if fused is None:
+            return d1_risk
+        fused_val = float(fused)
+        if fused_val == 0.0 and d1_risk > 0.0:
+            return d1_risk
+        return fused_val
+
+    def _detect_scenes_with_yolo_chunks(
+        self,
+        video_id: str,
+        video_path: str,
+        duration: float,
+        progress_callback: Optional[Callable[[str, int, str, str, Dict[str, Any]], None]] = None,
+    ):
+        """Chunk video into bounded intervals for ByteTrack detection + <=4s heartbeats."""
+        from app.inference.client import inference_client
+        from app.inference.contracts import YoloTrackChunkRequest
+
+        chunk_sec = max(5.0, float(settings.YOLO_CHUNK_SEC))
+        heartbeat_sec = max(0.5, float(settings.YOLO_HEARTBEAT_SEC))
+        stride_sec = max(0.1, float(settings.YOLO_STRIDE_SEC))
+        max_scene_len = float(getattr(settings, "MAX_SCENE_LEN_SEC", 30.0))
+        min_scene_len = float(getattr(settings, "MIN_SCENE_LEN_SEC", 1.5))
+        track_classes = settings.yolo_track_class_ids()
+
+        all_samples = []
+        all_kin_events: list[dict[str, Any]] = []
+        self._last_yolo_kinematic_events = []
+        chunk_start = 0.0
+        chunk_idx = 0
+        total_chunks = max(1, int(np.ceil(duration / chunk_sec)))
+        while chunk_start < duration - 1e-3:
+            chunk_end = min(duration, chunk_start + chunk_sec)
+            resp = inference_client.yolo_track_chunk(
+                YoloTrackChunkRequest(
+                    video_path=str(video_path),
+                    t_start=round(chunk_start, 2),
+                    t_end=round(chunk_end, 2),
+                    stride_sec=stride_sec,
+                    heartbeat_sec=heartbeat_sec,
+                    conf_threshold=float(settings.YOLO_CONF_THRESHOLD),
+                    classes=track_classes,
+                    reset_tracker=(chunk_idx == 0),
+                )
+            )
+            all_samples.extend(getattr(resp, "samples", []) or [])
+            for ev in getattr(resp, "kinematic_events", []) or []:
+                if hasattr(ev, "model_dump"):
+                    all_kin_events.append(ev.model_dump())
+                elif isinstance(ev, dict):
+                    all_kin_events.append(dict(ev))
+            chunk_idx += 1
+            if progress_callback:
+                sub_pct = int((chunk_idx / total_chunks) * 100)
+                macro_pct = 20 + int((sub_pct / 100.0) * 15)
+                progress_callback(
+                    video_id,
+                    macro_pct,
+                    f"YOLO26n Tracking Chunk {chunk_idx}/{total_chunks} ({chunk_end:.0f}s/{duration:.0f}s)",
+                    "scene_detect",
+                    {"sub_percent": sub_pct, "current_sec": round(chunk_end, 1), "duration_sec": round(duration, 1)},
+                )
+            chunk_start = chunk_end
+
+        self._last_yolo_kinematic_events = all_kin_events
+
+        if not all_samples:
+            return [], []
+
+        anchor_ts = sorted({round(float(s.timestamp_sec), 2) for s in all_samples})
+        active_ts = sorted({round(float(s.timestamp_sec), 2) for s in all_samples if s.reason == "track_event"})
+
+        # Build event-aligned intervals around contiguous tracks, then tile full timeline.
+        event_windows = []
+        for ts in active_ts:
+            if not event_windows or (ts - event_windows[-1][1]) > max(2.0, heartbeat_sec):
+                event_windows.append([max(0.0, ts - 1.0), min(duration, ts + 1.0)])
+            else:
+                event_windows[-1][1] = min(duration, ts + 1.0)
+
+        boundaries = {0.0, round(duration, 2)}
+        for w_start, w_end in event_windows:
+            boundaries.add(round(w_start, 2))
+            boundaries.add(round(w_end, 2))
+        pts = sorted(boundaries)
+
+        scenes = []
+        for a, b in zip(pts[:-1], pts[1:]):
+            if (b - a) < min_scene_len and scenes:
+                scenes[-1] = (scenes[-1][0], round(b, 2))
+                continue
+            scenes.append((round(a, 2), round(b, 2)))
+
+        refined = []
+        for s_start, s_end in scenes:
+            span = s_end - s_start
+            if span <= max_scene_len:
+                refined.append((round(s_start, 2), round(s_end, 2)))
+            else:
+                n_chunks = int(np.ceil(span / max_scene_len))
+                sub_dur = span / n_chunks
+                for i in range(n_chunks):
+                    c0 = s_start + i * sub_dur
+                    c1 = s_start + (i + 1) * sub_dur if i < n_chunks - 1 else s_end
+                    refined.append((round(c0, 2), round(c1, 2)))
+
+        return refined or [(0.0, round(duration, 2))], anchor_ts
+
+    def _build_d1_triage_v2_rows(
+        self,
+        video_id: str,
+        scenes: list[dict],
+        triage_by_scene: Dict[str, Any],
+        kinematics_by_scene: Optional[Dict[str, Dict[str, Any]]] = None,
+        vlm_updates: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> list[dict[str, Any]]:
+        now = datetime.datetime.now().isoformat()
+        scene_lookup = {str(s.get("id")): s for s in scenes}
+        kin_map = kinematics_by_scene or {}
+        updates = vlm_updates or {}
+        rows: list[dict[str, Any]] = []
+        for sid, r in triage_by_scene.items():
+            sc = scene_lookup.get(str(sid), {})
+            base_tags = list(getattr(r, "action_tags", []) or [])
+            flags = dict(getattr(r, "flags", {}) or {})
+            kin_payload = kin_map.get(str(sid), {})
+            fused_risk = self._effective_triage_risk(r)
+            vlm_status = "unverified"
+            vlm_confirmed = False
+            vlm_reason = ""
+            if str(sid) in updates:
+                upd = updates[str(sid)]
+                vlm_status = str(upd.get("vlm_status", "unverified"))
+                vlm_confirmed = bool(upd.get("vlm_confirmed", False))
+                vlm_reason = str(upd.get("vlm_reason", "") or "")
+                fused_risk = float(upd.get("fused_risk_score", fused_risk))
+                merged_tags = list(upd.get("action_tags", base_tags))
+            else:
+                merged_tags = base_tags
+            priority = "high_risk" if fused_risk >= float(settings.D1_RISK_THRESHOLD) else "routine"
+            rows.append({
+                "id": f"{video_id}:{sid}",
+                "video_id": str(video_id),
+                "scene_id": str(sid),
+                "t_start": float(sc.get("t_start", 0.0)),
+                "t_end": float(sc.get("t_end", 0.0)),
+                "d1_risk_score": float(getattr(r, "d1_risk_score", 0.0) or 0.0),
+                "person_prob": float(getattr(r, "person_prob", 0.0) or 0.0),
+                "vehicle_prob": float(getattr(r, "vehicle_prob", 0.0) or 0.0),
+                "behavior_label": str(getattr(r, "behavior_label", "empty_corridor") or "empty_corridor"),
+                "primary_color": str(getattr(r, "primary_color", "none") or "none"),
+                "caption_priority": priority,
+                "model_id": settings.D1_MODEL_ID,
+                "created_at": now,
+                "action_tags_json": json.dumps(merged_tags, ensure_ascii=False),
+                "flags_json": json.dumps(flags, ensure_ascii=False),
+                "kinematics_json": json.dumps(kin_payload, ensure_ascii=False),
+                "fused_risk_score": float(round(fused_risk, 4)),
+                "vlm_status": vlm_status,
+                "vlm_confirmed": vlm_confirmed,
+                "vlm_reason": vlm_reason,
+            })
+        return rows
+
+    def _persist_d1_triage_v2(self, video_id: str, rows: list[dict[str, Any]]) -> None:
+        """Atomically replace d1_triage_v2 rows for video_id and clear stale v1 rows."""
+        try:
+            tbl = db_manager.get_table("d1_triage_v2")
+            try:
+                tbl.delete(f"video_id = '{video_id}'")
+            except Exception:
+                pass
+            if rows:
+                tbl.add(rows)
+            try:
+                db_manager.get_table("d1_triage_v1").delete(f"video_id = '{video_id}'")
+            except Exception:
+                pass
+        except Exception as exc:
+            logger.warning(f"Notice saving d1_triage_v2 rows for {video_id}: {exc}")
+
+    def _run_d1_triage_stage(
+        self,
+        video_id: str,
+        scenes: list[dict],
+        choose_frames_fn,
+        kinematics_by_scene: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> dict[str, Any]:
+        """Score all scenes with LiquidAI/d1-3B, persist d1_triage_v2, and unload d1."""
+        from app.inference.client import inference_client
+        from app.inference.contracts import D1SceneTriageItem, D1TriageRequest
+
+        kin_map = kinematics_by_scene or {}
+        triage_items = []
+        for scene in scenes:
+            sid = str(scene.get("id"))
+            paths, _ = choose_frames_fn(sid)
+            if paths:
+                scene_kin = kin_map.get(sid) or {}
+                triage_items.append(
+                    D1SceneTriageItem(
+                        scene_id=sid,
+                        t_start=float(scene.get("t_start", 0.0)),
+                        t_end=float(scene.get("t_end", 0.0)),
+                        frame_paths=paths[:4],
+                        kinematic_telemetry=dict(scene_kin.get("summary") or {}),
+                        kinematic_events=list(scene_kin.get("events") or []),
+                    )
+                )
+        if not triage_items:
+            return {}
+
+        triage_results = []
+        batch_size = 16
+        try:
+            for start_idx in range(0, len(triage_items), batch_size):
+                batch = triage_items[start_idx : start_idx + batch_size]
+                is_last = (start_idx + batch_size) >= len(triage_items)
+                resp = inference_client.d1_triage_scenes(
+                    D1TriageRequest(scenes=batch, release_after=is_last)
+                )
+                triage_results.extend(resp.results)
+        finally:
+            try:
+                inference_client.d1_unload()
+            except Exception:
+                pass
+
+        by_scene = {r.scene_id: r for r in triage_results}
+        rows = self._build_d1_triage_v2_rows(
+            video_id=video_id,
+            scenes=scenes,
+            triage_by_scene=by_scene,
+            kinematics_by_scene=kin_map,
+        )
+        self._persist_d1_triage_v2(video_id, rows)
+        return by_scene
 
     def process_video_phase2_background(
         self,
@@ -540,6 +940,14 @@ class ProgressiveIngestionManager:
         fallback_count = sum(1 for row in existing if fallback and row.get("vlm_backend") == fallback.backend)
 
         effective_frame_limit = int(max_frames_per_scene or settings.CAPTION_MAX_FRAMES_PER_SCENE)
+        kinematics_by_scene = self._load_video_kinematics(video_id)
+        kin_severity = {
+            "falling_collapsed": 5,
+            "unattended_bag_drop": 4,
+            "running_rushing": 3,
+            "bending_picking_up": 2,
+            "loitering_pacing": 1,
+        }
 
         def choose_frames(scene_id: str):
             group = sorted(
@@ -549,30 +957,87 @@ class ProgressiveIngestionManager:
             if not group:
                 return [], []
             count = min(len(group), max(1, effective_frame_limit))
+            scene_kin = kinematics_by_scene.get(str(scene_id)) or {}
+            kin_events = list(scene_kin.get("events") or [])
+            if kin_events and len(group) > count:
+                primary_ev = max(
+                    kin_events,
+                    key=lambda ev: (
+                        kin_severity.get(str(ev.get("tag") or ""), 0),
+                        float(ev.get("confidence", 0.0) or 0.0),
+                    ),
+                )
+                peak_ts = float(primary_ev.get("peak_timestamp", group[len(group) // 2].get("timestamp", 0.0)))
+                ev_start = float(primary_ev.get("t_start", peak_ts))
+                scene_t0 = float(group[0].get("timestamp", 0.0))
+                pre_ts = max(scene_t0, min(ev_start, peak_ts - 2.0))
+                targets = [pre_ts, peak_ts - 1.0, peak_ts, peak_ts + 1.0]
+                picked_indices: list[int] = []
+                for target in targets:
+                    best_idx = min(
+                        range(len(group)),
+                        key=lambda idx: abs(float(group[idx].get("timestamp", 0.0)) - target),
+                    )
+                    if best_idx not in picked_indices:
+                        picked_indices.append(best_idx)
+                    if len(picked_indices) >= count:
+                        break
+                if len(picked_indices) < count:
+                    uniform_idx = np.linspace(0, len(group) - 1, count).round().astype(int).tolist()
+                    for idx in uniform_idx:
+                        if idx not in picked_indices:
+                            picked_indices.append(idx)
+                        if len(picked_indices) >= count:
+                            break
+                picked_indices = sorted(picked_indices[:count])
+                selected = [group[index] for index in picked_indices]
+                return [str(row["frame_path"]) for row in selected], [float(row.get("timestamp", 0.0)) for row in selected]
             indexes = np.linspace(0, len(group) - 1, count).round().astype(int).tolist()
             selected = [group[index] for index in indexes]
             return [str(row["frame_path"]) for row in selected], [float(row.get("timestamp", 0.0)) for row in selected]
 
-        def caption_with_backend(backend: str, paths: list[str], timestamps: list[float], max_frames: int):
+        def caption_with_backend(
+            backend: str,
+            paths: list[str],
+            timestamps: list[float],
+            max_frames: int,
+            expect_confirmation: bool = False,
+            suspected_tags: Optional[list[str]] = None,
+        ):
+            base_prompt = (
+                "Analyze visible visual content in these chronological CCTV/surveillance video frames. "
+                "Describe specifically what happens across time: count exact number of persons/animals/vehicles, "
+                "their distinct clothing or colors, entries/exits, interactions, and specific physical motions (such as running, walking, carrying items). "
+                "Return exactly one compact JSON object with keys summary, objects, attributes, "
+                "actions, relations, temporal_events, uncertainty. Do not use OCR, subtitles, "
+                "audio, names, or face recognition. Keep summary informative and concise (under 40 words). "
+                "List short items in each array, and use empty arrays when absent."
+            )
+            if expect_confirmation:
+                tags_hint = ", ".join(suspected_tags or []) or "general_anomaly"
+                prompt_text = (
+                    f"{base_prompt} Also verify whether a genuine university hallway anomaly or suspicious behavior "
+                    f"(suspected: {tags_hint}) actually occurs across these frames, vs routine hallway activity "
+                    "(normal walking, standing and chatting, or normal camera perspective). Include three extra JSON keys: "
+                    "confirmed_anomaly (boolean true/false), action_tags (array of matching canonical tags from "
+                    "[loitering_pacing, running_rushing, bending_picking_up, falling_collapsed, unattended_bag_drop, "
+                    "peering_or_tampering, object_drop_or_theft, evasive_behavior, fighting_or_vandalism]), "
+                    "and confirmation_reason (short <=20-word visual justification). Do not include markdown or extra keys."
+                )
+            else:
+                prompt_text = f"{base_prompt} Do not include markdown or extra keys."
             request = CaptionRequest(
                 scene_id="",
                 frame_paths=paths[:max_frames],
                 timestamps=timestamps[:max_frames],
-                prompt=(
-                    "Analyze visible visual content in these chronological CCTV/surveillance video frames. "
-                    "Describe specifically what happens across time: count exact number of persons/animals/vehicles, "
-                    "their distinct clothing or colors, entries/exits, interactions, and specific physical motions (such as running, walking, carrying items). "
-                    "Return exactly one compact JSON object with keys summary, objects, attributes, "
-                    "actions, relations, temporal_events, uncertainty. Do not use OCR, subtitles, "
-                    "audio, names, or face recognition. Keep summary informative and concise (under 40 words). "
-                    "List short items in each array, and use empty arrays when absent. "
-                    "Do not include markdown or extra keys."
-                ),
+                prompt=prompt_text,
                 prompt_version=settings.CAPTION_PROMPT_VERSION,
                 max_new_tokens=max(512, int(settings.CAPTION_MAX_NEW_TOKENS)),
                 vlm_backend=backend,
                 release_after=False,
                 max_frames=max_frames,
+                expect_confirmation=expect_confirmation,
+                suspected_tags=list(suspected_tags or []),
             )
             if settings.INFERENCE_WORKER_ENABLED:
                 return inference_client.vlm_caption(request, timeout_sec=240.0)
@@ -597,6 +1062,24 @@ class ProgressiveIngestionManager:
                 )
                 return
 
+        triage_by_scene: Dict[str, Any] = {}
+        if settings.ENABLE_D1_TRIAGE and settings.INFERENCE_WORKER_ENABLED:
+            try:
+                triage_by_scene = self._run_d1_triage_stage(
+                    video_id, scenes, choose_frames, kinematics_by_scene=kinematics_by_scene
+                )
+                if triage_by_scene:
+                    # Prioritize highest-risk scenes before routine ones.
+                    scenes = sorted(
+                        scenes,
+                        key=lambda s: self._effective_triage_risk(triage_by_scene.get(str(s.get("id")))),
+                        reverse=True,
+                    )
+            except Exception as triage_exc:
+                logger.warning(f"Stage 2 d1 triage failed for {video_id}, falling back to full VLM captioning: {triage_exc}")
+                triage_by_scene = {}
+
+        vlm_triage_updates: Dict[str, Dict[str, Any]] = {}
         try:
             for index, scene in enumerate(scenes):
                 if str(video_id) in self.cancelled_caption_jobs:
@@ -609,10 +1092,66 @@ class ProgressiveIngestionManager:
                 paths, timestamps = choose_frames(scene_id)
                 if not paths:
                     continue
+
+                triage = triage_by_scene.get(scene_id)
+                triage_risk = self._effective_triage_risk(triage)
+                if (
+                    triage is not None
+                    and settings.D1_SELECTIVE_CAPTION_ONLY
+                    and triage_risk < float(settings.D1_RISK_THRESHOLD)
+                ):
+                    behavior_txt = str(triage.behavior_label or "routine").replace("_", " ")
+                    color_txt = str(triage.primary_color or "none")
+                    routine_summary = (
+                        f"Routine {behavior_txt} scene (primary color: {color_txt}, "
+                        f"d1 risk {triage_risk:.2f})."
+                    )
+                    routine_resp = CaptionResponse(
+                        text=routine_summary,
+                        summary=routine_summary,
+                        objects=["person"] if float(triage.person_prob) >= 0.5 else (["vehicle"] if float(triage.vehicle_prob) >= 0.5 else []),
+                        attributes=[color_txt] if color_txt not in {"", "none"} else [],
+                        actions=[behavior_txt],
+                        model_id=settings.D1_MODEL_ID,
+                        status="generated",
+                        vlm_backend=primary.backend,
+                        quantization=primary.quantization,
+                        input_mode=primary.input_mode,
+                        artifact_version=job_version,
+                        json_valid=True,
+                    )
+                    vlm_artifact_store.save_caption(
+                        video_id, primary, "scene", scene_id,
+                        float(scene.get("t_start", 0.0)), float(scene.get("t_end", 0.0)), timestamps, routine_resp,
+                        settings.CAPTION_PROMPT_VERSION, artifact_version=job_version,
+                    )
+                    existing_ids.add(scene_id)
+                    if progress_callback:
+                        percent = int(((index + 1) / max(1, len(scenes))) * 100)
+                        progress_callback(
+                            video_id,
+                            percent,
+                            f"{primary.label}: Scene {index + 1}/{len(scenes)} (d1 routine summary)",
+                            "dense_visual_caption",
+                            {"scene_idx": index + 1, "total_scenes": len(scenes), "fallback_count": fallback_count},
+                        )
+                    continue
+
+                is_high_risk_triage = (
+                    triage is not None and triage_risk >= float(settings.D1_RISK_THRESHOLD)
+                )
+                suspected_tags = list(getattr(triage, "action_tags", []) or []) if is_high_risk_triage else []
                 response = None
                 backend_used = active_backend or primary.backend
                 try:
-                    response = caption_with_backend(backend_used, paths, timestamps, len(paths))
+                    response = caption_with_backend(
+                        backend_used,
+                        paths,
+                        timestamps,
+                        len(paths),
+                        expect_confirmation=is_high_risk_triage,
+                        suspected_tags=suspected_tags,
+                    )
                     if not getattr(response, "summary", "") and not getattr(response, "text", ""):
                         raise RuntimeError("empty caption response")
                     if backend_used == primary.backend and not bool(getattr(response, "json_valid", False)):
@@ -627,7 +1166,14 @@ class ProgressiveIngestionManager:
                             pass
                         active_backend = fallback.backend
                         try:
-                            response = caption_with_backend(fallback.backend, paths, timestamps, min(len(paths), settings.CAPTION_RETRY_FRAMES))
+                            response = caption_with_backend(
+                                fallback.backend,
+                                paths,
+                                timestamps,
+                                min(len(paths), settings.CAPTION_RETRY_FRAMES),
+                                expect_confirmation=is_high_risk_triage,
+                                suspected_tags=suspected_tags,
+                            )
                             fallback_count += 1
                         except Exception as fallback_error:
                             logger.error(f"Fallback caption failed for scene {scene_id}: {fallback_error}")
@@ -642,9 +1188,50 @@ class ProgressiveIngestionManager:
                         settings.CAPTION_PROMPT_VERSION, artifact_version=job_version,
                     )
                     existing_ids.add(scene_id)
+                    if triage is not None and is_high_risk_triage:
+                        confirmed = getattr(response, "confirmed_anomaly", None)
+                        reason = str(getattr(response, "confirmation_reason", "") or "")
+                        merged_tags = list(getattr(triage, "action_tags", []) or [])
+                        for t in getattr(response, "action_tags", []) or []:
+                            t_str = str(t).strip()
+                            if t_str and t_str not in merged_tags:
+                                merged_tags.append(t_str)
+                        if confirmed is True:
+                            vlm_triage_updates[scene_id] = {
+                                "vlm_status": "confirmed",
+                                "vlm_confirmed": True,
+                                "vlm_reason": reason,
+                                "fused_risk_score": max(triage_risk, 0.75),
+                                "action_tags": merged_tags,
+                            }
+                        elif confirmed is False:
+                            vlm_triage_updates[scene_id] = {
+                                "vlm_status": "refuted",
+                                "vlm_confirmed": False,
+                                "vlm_reason": reason,
+                                "fused_risk_score": min(triage_risk, 0.20),
+                                "action_tags": list(getattr(triage, "action_tags", []) or []),
+                            }
+                        else:
+                            vlm_triage_updates[scene_id] = {
+                                "vlm_status": "unverified",
+                                "vlm_confirmed": False,
+                                "vlm_reason": reason,
+                                "fused_risk_score": triage_risk,
+                                "action_tags": merged_tags,
+                            }
                 if progress_callback:
                     percent = int(((index + 1) / max(1, len(scenes))) * 100)
-                    progress_callback(video_id, percent, f"CapRL Q6 captions: Scene {index + 1}/{len(scenes)}", "dense_visual_caption", {"scene_idx": index + 1, "total_scenes": len(scenes), "fallback_count": fallback_count})
+                    progress_callback(video_id, percent, f"{primary.label} captions: Scene {index + 1}/{len(scenes)}", "dense_visual_caption", {"scene_idx": index + 1, "total_scenes": len(scenes), "fallback_count": fallback_count})
+            if triage_by_scene and vlm_triage_updates:
+                final_rows = self._build_d1_triage_v2_rows(
+                    video_id=video_id,
+                    scenes=scenes,
+                    triage_by_scene=triage_by_scene,
+                    kinematics_by_scene=kinematics_by_scene,
+                    vlm_updates=vlm_triage_updates,
+                )
+                self._persist_d1_triage_v2(video_id, final_rows)
             complete = len(existing_ids) == len(scenes)
             status = "ready" if complete else ("ready" if active_version else "error")
             vlm_artifact_store.set_metadata(

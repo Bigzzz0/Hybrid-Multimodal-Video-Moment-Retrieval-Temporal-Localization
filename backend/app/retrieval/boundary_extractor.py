@@ -81,13 +81,16 @@ class TemporalBoundaryExtractor:
         raw_scores: Optional[np.ndarray] = None,
         transition_energy: Optional[np.ndarray] = None,
         scene_boundaries: Optional[Sequence[float]] = None,
-        min_duration_sec: float = 0.5,
+        min_duration_sec: float = 1.5,
         max_duration_sec: Optional[float] = None,
+        z_thresh: float = 0.30,
+        min_peak_drop: float = 0.008,
     ) -> List[Dict[str, Any]]:
-        """Return local maxima from 2/4/8/... second rolling windows.
+        """Extract scale-fair contiguous proposals on un-flattened visual/hybrid scores.
 
-        ``scores`` is display-normalized for peak finding while ``raw_scores``
-        is preserved as ``rank_score`` for calibration.
+        Uses ``min(mean + z_thresh * std, peak - min_peak_drop)`` on ``raw_scores``
+        so brief spikes stay crisp while uniform sustained events remain intact
+        instead of collapsing into narrow fixed windows.
         """
         axis = np.asarray(time_axis, dtype=np.float32)
         signal = np.asarray(scores, dtype=np.float32)
@@ -98,62 +101,78 @@ class TemporalBoundaryExtractor:
         raw = np.asarray(raw_scores if raw_scores is not None else signal, dtype=np.float32)
         if len(raw) != len(signal):
             raw = signal
-        hz = 1.0 / max(1e-6, float(axis[1] - axis[0])) if len(axis) > 1 else 1.0
+
         duration = float(axis[-1])
-        # Use 2, 4, 8, ... second windows and cap the final window at the
-        # actual video duration so very long videos do not create an
-        # out-of-range proposal scale.
-        scales = [min(2.0, max(0.5, duration))]
-        while scales[-1] < duration:
-            next_scale = min(duration, scales[-1] * 2.0)
-            if next_scale <= scales[-1] + 1e-6:
-                break
-            scales.append(next_scale)
-        if max_duration_sec is not None:
-            scales = [s for s in scales if s <= max_duration_sec] or [max_duration_sec]
+        first_ts = float(axis[0])
+        step_sec = float(axis[1] - axis[0]) if len(axis) > 1 else 0.5
+        mu = float(np.mean(raw))
+        sd = float(np.std(raw))
+        peak = float(np.max(raw))
+        if peak <= 1e-6 and float(np.max(signal)) <= 1e-6:
+            return []
+
+        thr = min(mu + float(z_thresh) * sd, peak - float(min_peak_drop))
+        active = raw >= thr
+        interior_cuts = [float(b) for b in (scene_boundaries or []) if first_ts + 0.5 < float(b) < duration - 0.5]
+
         proposals: List[Dict[str, Any]] = []
-        for scale in scales:
-            width = max(1, int(round(scale * hz)))
-            kernel = np.ones(width, dtype=np.float32) / float(width)
-            mean_signal = np.convolve(signal, kernel, mode="same")
-            radius = max(1, width // 2)
-            for center in range(len(signal)):
-                lo, hi = max(0, center - radius), min(len(signal), center + radius + 1)
-                if float(signal[center]) <= 1e-6:
-                    continue
-                if float(signal[center]) < float(np.max(signal[lo:hi])) - 1e-7:
-                    continue
-                if center > 0 and signal[center] < signal[center - 1] - 1e-7:
-                    continue
-                if center + 1 < len(signal) and signal[center] < signal[center + 1] - 1e-7:
-                    continue
-                start, end = self._refine_interval(axis, signal, center, radius, transition_energy, scene_boundaries)
-                if end - start < min_duration_sec:
-                    end = min(float(axis[-1]), start + min_duration_sec)
-                if max_duration_sec is not None and end - start > max_duration_sec:
-                    end = min(float(axis[-1]), start + max_duration_sec)
-                local_mean = float(mean_signal[center])
-                contrast = float(signal[center] - np.mean(signal[lo:hi]))
-                display_score = float(np.clip(0.60 * signal[center] + 0.30 * local_mean + 0.10 * max(0.0, contrast), 0.0, 1.0))
-                mask = (axis >= start) & (axis <= end)
-                raw_values = raw[mask] if np.any(mask) else np.asarray([raw[center]], dtype=np.float32)
-                raw_peak = float(np.max(raw_values))
-                raw_mean = float(np.mean(raw_values))
-                raw_contrast = float(raw_peak - np.mean(raw[lo:hi]))
-                # Keep an unnormalised score for calibration.  The display
-                # score above is intentionally normalized only for the heatmap
-                # and peak visualisation.
-                raw_rank_score = 0.60 * raw_peak + 0.30 * raw_mean + 0.10 * max(0.0, raw_contrast)
-                proposals.append({
-                    "t_start": round(start, 3), "t_end": round(end, 3),
-                    "score": display_score, "rank_score": float(raw_rank_score), "scale_sec": scale,
-                })
-        proposals.sort(key=lambda item: (-float(item["score"]), float(item["t_start"]), float(item["t_end"])))
+        i = 0
+        while i < len(active):
+            if not active[i]:
+                i += 1
+                continue
+            j = i
+            while j + 1 < len(active) and active[j + 1]:
+                j += 1
+            start = max(first_ts, float(axis[i]))
+            end = min(duration, float(axis[j]) + step_sec)
+            if end - start < min_duration_sec:
+                mid = 0.5 * (start + end)
+                start = max(first_ts, mid - 0.5 * min_duration_sec)
+                end = min(duration, start + min_duration_sec)
+            if max_duration_sec is not None and end - start > max_duration_sec:
+                end = min(duration, start + max_duration_sec)
+            if interior_cuts:
+                nearby_start = [b for b in interior_cuts if abs(b - start) <= 1.0]
+                nearby_end = [b for b in interior_cuts if abs(b - end) <= 1.0]
+                if nearby_start:
+                    start = max(first_ts, min(nearby_start, key=lambda v: abs(v - start)))
+                if nearby_end:
+                    end = min(duration, min(nearby_end, key=lambda v: abs(v - end)))
+            if end < start:
+                end = start
+
+            seg_raw = raw[i : j + 1]
+            rank_score = float(0.70 * float(np.max(seg_raw)) + 0.30 * float(np.mean(seg_raw)))
+            display_score = float(np.clip(rank_score, 0.0, 1.0))
+            proposals.append({
+                "t_start": round(start, 3),
+                "t_end": round(end, 3),
+                "score": display_score,
+                "rank_score": rank_score,
+                "scale_sec": round(end - start, 3),
+            })
+            i = j + 1
+
+        if not proposals:
+            center = int(np.argmax(raw))
+            start = max(first_ts, float(axis[center]) - 0.5 * min_duration_sec)
+            end = min(duration, start + min_duration_sec)
+            val = float(raw[center])
+            proposals.append({
+                "t_start": round(start, 3),
+                "t_end": round(end, 3),
+                "score": float(np.clip(val, 0.0, 1.0)),
+                "rank_score": val,
+                "scale_sec": round(end - start, 3),
+            })
+
+        proposals.sort(key=lambda item: (-float(item["rank_score"]), float(item["t_start"]), float(item["t_end"])))
         compact: List[Dict[str, Any]] = []
         for item in proposals:
             if all(self._temporal_iou(item, other) < 0.95 for other in compact):
                 compact.append(item)
-        return self.apply_gaussian_soft_nms(compact, sigma=0.40, iou_threshold=0.5, score_threshold=0.05)
+        return self.apply_gaussian_soft_nms(compact, sigma=0.40, iou_threshold=0.50, score_threshold=0.05)
 
     def extract_moments(self, time_axis: np.ndarray, scores: np.ndarray, **kwargs: Any) -> List[Dict[str, Any]]:
         """Compatibility wrapper for legacy callers."""

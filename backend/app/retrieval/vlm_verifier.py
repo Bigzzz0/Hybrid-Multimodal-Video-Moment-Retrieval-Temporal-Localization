@@ -373,6 +373,7 @@ class CapRLQ6VisualReranker:
                         grounding_evidence=list(candidate.get("grounding_evidence", [])),
                         semantic_requirements=list(semantic_requirements or []),
                         release_after=release_after,
+                        vlm_backend=settings.VLM_VERIFIER_BACKEND,
                     )
                     try:
                         worker = inference_client.verify(request)
@@ -398,8 +399,9 @@ class CapRLQ6VisualReranker:
                     }
                     self.last_cache_hits[cache_key] = False
             except Exception as exc:
-                self.last_warnings.append("caprl_q6_timeout_fallback" if "timeout" in str(exc).lower() else "caprl_q6_worker_unavailable")
-                logger.warning("CapRL Q6 worker verifier fallback: {}", exc)
+                backend_tag = str(settings.VLM_VERIFIER_BACKEND or "vlm")
+                self.last_warnings.append(f"{backend_tag}_timeout_fallback" if "timeout" in str(exc).lower() else f"{backend_tag}_worker_unavailable")
+                logger.warning("VLM worker verifier fallback ({}): {}", backend_tag, exc)
 
             # A worker failure must return the Fast candidate. Do not invoke
             # the removed Qwen3-VL-2B in-process fallback.
