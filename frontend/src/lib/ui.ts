@@ -127,6 +127,14 @@ const WARNING_COPY: Record<string, Omit<UiWarning, "code">> = {
     message: "CapRL Q6 ใช้เวลาเกินกำหนด จึงคงผล Fast เดิมไว้",
     severity: "warning",
   },
+  partial_legacy_skipped: {
+    message: "ข้ามวิดีโอที่ยังใช้ดัชนีรุ่นเก่า (ต้อง Rebuild index เพื่อค้นหาร่วมกัน)",
+    severity: "info",
+  },
+  no_compatible_videos: {
+    message: "ยังไม่มีวิดีโอที่สร้างดัชนี v2 พร้อมค้นหาข้ามวิดีโอ",
+    severity: "warning",
+  },
 };
 
 export function mapWarning(code: string): UiWarning {
@@ -148,7 +156,8 @@ export function formatMomentTime(seconds: number): string {
 }
 
 export function momentIdentity(moment: MomentItem): string {
-  return `${moment.occurrence_index ?? 0}:${moment.t_start.toFixed(3)}:${moment.t_end.toFixed(3)}`;
+  const base = `${moment.occurrence_index ?? 0}:${moment.t_start.toFixed(3)}:${moment.t_end.toFixed(3)}`;
+  return moment.video_id ? `${moment.video_id}:${base}` : base;
 }
 
 export function formatScore(score: number, calibrated: boolean): string {

@@ -119,13 +119,15 @@ export const apiClient = {
     videoId: string,
     topK: number = 5,
     profile: "fast" | "accurate" = "fast",
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    scope: "video" | "all" = "video"
   ): Promise<SearchResponse> {
     const res = await api.post<SearchResponse>("/search/moment", {
       query,
-      video_id: videoId,
+      video_id: videoId || null,
       top_k: topK,
       profile,
+      scope,
     }, { signal });
     return res.data;
   },

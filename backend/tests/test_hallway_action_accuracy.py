@@ -636,3 +636,131 @@ def test_web_ui_backend_guards_phase1_sticky_rebuild_lock_and_video_id_validatio
     res = captions_api.rebuild_captions("vid_1", max_frames=8, force=True)
     assert res["status"] == "already_running"
 
+
+def test_reconcile_orphan_jobs_and_cross_chunk_kinematic_stitching(monkeypatch, tmp_path):
+    from app.retrieval.vlm_artifacts import VLMArtifactStore, vlm_artifact_store
+    from app.inference.contracts import YoloTrackChunkRequest
+    from inference_worker.yolo_service import YoloTrackingService
+
+    # 1. reconcile_orphan_jobs must handle DB errors cleanly without NameError on logger,
+    #    and only process rows in running/pending state (never mark ready jobs as interrupted).
+    monkeypatch.setattr(VLMArtifactStore, "_rows", classmethod(lambda cls, *a, **kw: (_ for _ in ()).throw(RuntimeError("db down"))))
+    assert vlm_artifact_store.reconcile_orphan_jobs() == 0
+
+    monkeypatch.setattr(
+        VLMArtifactStore,
+        "_rows",
+        classmethod(lambda cls, table, where=None, limit=1000: [{"id": "m1", "video_id": "v1", "vlm_backend": "qwen3_vl_8b_q4km", "status": "ready", "build_status": "ready"}]),
+    )
+    assert vlm_artifact_store.reconcile_orphan_jobs() == 0
+
+    # 2. Cross-chunk continuity: bag accompanied at 57..59s (chunk 0) and left abandoned at 59..66s (crosses 60s boundary)
+    class FakeTensor:
+        def __init__(self, arr):
+            self.arr = np.asarray(arr)
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self.arr
+
+    class FakeBoxes:
+        def __init__(self, cls_arr, id_arr, xywh_arr, conf_arr):
+            self.cls = FakeTensor(cls_arr)
+            self.id = FakeTensor(id_arr)
+            self.xywh = FakeTensor(xywh_arr)
+            self.conf = FakeTensor(conf_arr)
+
+        def __len__(self):
+            return len(self.cls.arr)
+
+    class CrossChunkCap:
+        def __init__(self, path):
+            self.pos = 0
+
+        def isOpened(self):
+            return True
+
+        def get(self, prop):
+            return 4.0 if prop == 5 else 480.0  # 4 FPS, 120s
+
+        def set(self, prop, val):
+            self.pos = int(val)
+
+        def grab(self):
+            self.pos += 1
+            return self.pos <= 480
+
+        def retrieve(self):
+            return True, np.zeros((360, 640, 3), dtype=np.uint8)
+
+        def read(self):
+            ok = self.pos < 480
+            self.pos += 1
+            return ok, np.zeros((360, 640, 3), dtype=np.uint8)
+
+        def release(self):
+            return None
+
+    class CrossChunkYolo:
+        def __init__(self):
+            self.frame_t = 0.0
+
+        def track(self, bgr, persist=True, tracker="bytetrack.yaml", classes=None, conf=0.25, verbose=False):
+            t = self.frame_t
+            self.frame_t += 0.25
+            # t in 55..69s: person (id=1) enters with bag (id=2), drops it at t=58s, walks away 58.25..69s (~0.8 bh/s)
+            if 55.0 <= t < 58.0:
+                return [SimpleNamespace(boxes=FakeBoxes(
+                    [0, 24],
+                    [1, 2],
+                    [[200.0, 250.0, 44.0, 100.0], [215.0, 285.0, 30.0, 35.0]],
+                    [0.9, 0.8],
+                ))]
+            if 58.0 <= t <= 69.0:
+                px = 200.0 + 80.0 * (t - 58.0)
+                return [SimpleNamespace(boxes=FakeBoxes(
+                    [0, 24],
+                    [1, 2],
+                    [[px, 250.0, 44.0, 100.0], [215.0, 285.0, 30.0, 35.0]],
+                    [0.9, 0.8],
+                ))]
+            return [SimpleNamespace(boxes=None)]
+
+    monkeypatch.setattr("inference_worker.yolo_service.cv2.VideoCapture", CrossChunkCap)
+    yolo_inst = CrossChunkYolo()
+    svc = YoloTrackingService(model=yolo_inst)
+
+    # Chunk 0: 0..60s (bag abandoned only ~2s before chunk end -> not yet 5s)
+    r0 = svc.track_chunk(YoloTrackChunkRequest(
+        video_path=str(tmp_path / "long_hallway.mp4"),
+        t_start=0.0,
+        t_end=60.0,
+        stride_sec=0.25,
+        reset_tracker=True,
+    ))
+    assert "unattended_bag_drop" not in [e.tag for e in r0.kinematic_events]
+
+    # Chunk 1: 60..72s (reset_tracker=False -> tail buffer stitches 55..60s + 60..67s -> detects bag drop!)
+    yolo_inst.frame_t = 60.0
+    r1 = svc.track_chunk(YoloTrackChunkRequest(
+        video_path=str(tmp_path / "long_hallway.mp4"),
+        t_start=60.0,
+        t_end=72.0,
+        stride_sec=0.25,
+        reset_tracker=False,
+    ))
+    assert "unattended_bag_drop" in [e.tag for e in r1.kinematic_events]
+
+    # 3. _merge_chunk_kinematic_events deduplicates adjacent overlapping intervals of same (tag, track_id)
+    merged = ProgressiveIngestionManager._merge_chunk_kinematic_events([
+        {"tag": "loitering_pacing", "track_id": 5, "t_start": 50.0, "t_end": 60.0, "peak_timestamp": 55.0, "confidence": 0.72, "metrics": {"dwell_sec": 10.0}},
+        {"tag": "loitering_pacing", "track_id": 5, "t_start": 52.0, "t_end": 66.0, "peak_timestamp": 59.0, "confidence": 0.88, "metrics": {"dwell_sec": 14.0}},
+    ])
+    assert len(merged) == 1
+    assert merged[0]["t_start"] == 50.0
+    assert merged[0]["t_end"] == 66.0
+    assert merged[0]["confidence"] == 0.88
+
+

@@ -22,6 +22,9 @@ interface SearchSectionProps {
   isSearching: boolean;
   searchProfile: "fast" | "accurate";
   onSearchProfileChange: (p: "fast" | "accurate") => void;
+  searchScope?: "video" | "all";
+  onSearchScopeChange?: (s: "video" | "all") => void;
+  videoCount?: number;
   videoId?: string;
   searchInputRef: React.RefObject<HTMLInputElement>;
   recentQueries: string[];
@@ -113,6 +116,9 @@ export const SearchSection: React.FC<SearchSectionProps> = ({
   isSearching,
   searchProfile,
   onSearchProfileChange,
+  searchScope = "video",
+  onSearchScopeChange,
+  videoCount = 0,
   videoId,
   searchInputRef,
   recentQueries,
@@ -178,7 +184,7 @@ export const SearchSection: React.FC<SearchSectionProps> = ({
         {/* Search Submit Button */}
         <button
           type="submit"
-          disabled={isSearching || !videoId}
+          disabled={isSearching || (searchScope === "all" ? videoCount === 0 : !videoId)}
           className="inline-flex flex-shrink-0 items-center gap-2 rounded-xl bg-[var(--accent)] px-5 py-3 text-xs font-semibold text-[var(--accent-text)] shadow-sm transition-opacity hover:opacity-95 disabled:opacity-50 cursor-pointer"
         >
           {isSearching ? (
@@ -195,9 +201,41 @@ export const SearchSection: React.FC<SearchSectionProps> = ({
         </button>
       </form>
 
-      {/* 2. Controls Row: Search Profile, Frame Density, Rebuild/Resume, Worker Status */}
+      {/* 2. Controls Row: Search Scope, Search Profile, Frame Density, Rebuild/Resume, Worker Status */}
       <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
         <div className="flex flex-wrap items-center gap-3">
+          {/* Scope Selector */}
+          {onSearchScopeChange && (
+            <div className="flex items-center gap-1.5">
+              <span className="text-[11px] text-[var(--text-muted)]">{t("search.scope")}</span>
+              <div className="flex items-center rounded-lg border border-[var(--line)] bg-[var(--bg)] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => onSearchScopeChange("video")}
+                  className={`rounded-md px-2.5 py-1 text-xs transition-colors ${
+                    searchScope === "video"
+                      ? "bg-[var(--panel)] font-semibold text-[var(--text)] shadow-sm"
+                      : "text-[var(--text-muted)] hover:text-[var(--text)]"
+                  }`}
+                >
+                  {t("search.scope.video")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSearchScopeChange("all")}
+                  disabled={videoCount === 0}
+                  className={`rounded-md px-2.5 py-1 text-xs transition-colors disabled:opacity-50 ${
+                    searchScope === "all"
+                      ? "bg-[var(--panel)] font-semibold text-[var(--text)] shadow-sm"
+                      : "text-[var(--text-muted)] hover:text-[var(--text)]"
+                  }`}
+                >
+                  {t("search.scope.all")} ({videoCount})
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Mode Selector */}
           <div className="flex items-center gap-1.5">
             <span className="text-[11px] text-[var(--text-muted)]">{t("search.mode")}</span>
@@ -280,7 +318,7 @@ export const SearchSection: React.FC<SearchSectionProps> = ({
         </div>
 
         {/* Right Side: Live Worker / Phase 2 Status Pill */}
-        {videoId && (
+        {(videoId || searchScope === "all") && (
           <div
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
               workerOffline
@@ -290,7 +328,13 @@ export const SearchSection: React.FC<SearchSectionProps> = ({
                 : "border-[var(--line)] bg-[var(--bg)] text-[var(--text-muted)]"
             }`}
           >
-            {workerOffline ? (
+            {searchScope === "all" ? (
+              <span>
+                {language === "th"
+                  ? `ค้นหาข้ามวิดีโอ (${videoCount} คลิป)`
+                  : `All Videos Scope (${videoCount})`}
+              </span>
+            ) : workerOffline ? (
               <>
                 <WifiOff className="h-3.5 w-3.5" />
                 <span>{language === "th" ? "Worker :8011 ออฟไลน์" : "Worker :8011 Offline"}</span>

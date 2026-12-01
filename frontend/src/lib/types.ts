@@ -42,6 +42,8 @@ export interface ActionSuggestionCategory {
 export interface MomentItem {
   backend?: "gemma2" | "siglip2";
   modalities?: string[];
+  video_id?: string | null;
+  video_filename?: string | null;
   evidence?: Record<string, unknown>;
   t_start: number;
   t_end: number;
@@ -100,8 +102,11 @@ export interface SearchResponse {
   accurate_checked?: number;
   query: string;
   video_id: string;
+  scope?: "video" | "all";
+  searched_videos_count?: number;
   moments: MomentItem[];
   timeline_heatmap: number[];
+  heatmaps_by_video?: Record<string, number[]>;
   total_duration: number;
   latency_ms: number;
   top_k: number;

@@ -40,8 +40,12 @@ function syncUrlVideoId(videoId: string | null): void {
   } catch {}
 }
 
+export interface SelectVideoOptions {
+  preserveSearch?: boolean;
+}
+
 export interface UseVideoWorkspaceOptions {
-  onVideoChanged?: (video: VideoMetadata | null) => void;
+  onVideoChanged?: (video: VideoMetadata | null, options?: SelectVideoOptions) => void;
 }
 
 export function useVideoWorkspace(options?: UseVideoWorkspaceOptions) {
@@ -62,11 +66,11 @@ export function useVideoWorkspace(options?: UseVideoWorkspaceOptions) {
   const onVideoChangedRef = useRef(options?.onVideoChanged);
   onVideoChangedRef.current = options?.onVideoChanged;
 
-  const selectVideo = useCallback((video: VideoMetadata | null) => {
+  const selectVideo = useCallback((video: VideoMetadata | null, selectOptions?: SelectVideoOptions) => {
     setSelectedVideoState(video);
     setStoredActiveVideoId(video?.id ?? null);
     syncUrlVideoId(video?.id ?? null);
-    onVideoChangedRef.current?.(video);
+    onVideoChangedRef.current?.(video, selectOptions);
   }, []);
 
   const fetchVideos = useCallback(

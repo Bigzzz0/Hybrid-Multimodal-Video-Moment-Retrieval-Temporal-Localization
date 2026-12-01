@@ -22,6 +22,7 @@ const RECENT_QUERIES_KEY = "videomoment_recent_queries";
 export default function DashboardPage() {
   const [searchQuery, setSearchQuery] = useState("");
   const [searchProfile, setSearchProfile] = useState<"fast" | "accurate">("fast");
+  const [searchScope, setSearchScope] = useState<"video" | "all">("video");
   const [isSearching, setIsSearching] = useState(false);
   const [searchResult, setSearchResult] = useState<SearchResponse | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -59,8 +60,10 @@ export default function DashboardPage() {
   };
 
   const workspace = useVideoWorkspace({
-    onVideoChanged: () => {
-      clearSearchState();
+    onVideoChanged: (_video, opts) => {
+      if (!opts?.preserveSearch) {
+        clearSearchState();
+      }
     },
   });
 
@@ -134,6 +137,17 @@ export default function DashboardPage() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [activeMoment]);
 
+  const switchVideoForMoment = (m: MomentItem) => {
+    if (!m.video_id || m.video_id === workspace.selectedVideo?.id) {
+      return workspace.selectedVideo;
+    }
+    const target = workspace.videos.find((v) => v.id === m.video_id) || null;
+    if (target) {
+      workspace.selectVideo(target, { preserveSearch: true });
+    }
+    return target;
+  };
+
   const handleSearch = async (queryToSearch?: string) => {
     const q = (queryToSearch !== undefined ? queryToSearch : searchQuery).trim();
     if (!q) return;
@@ -142,8 +156,13 @@ export default function DashboardPage() {
       setSearchQuery(queryToSearch);
     }
 
-    if (!workspace.selectedVideo?.id) {
+    const videoId = workspace.selectedVideo?.id || "";
+    if (searchScope === "video" && !videoId) {
       setSearchError("กรุณาเลือกวิดีโอก่อนค้นหา");
+      return;
+    }
+    if (searchScope === "all" && workspace.videos.length === 0) {
+      setSearchError("กรุณานำเข้าวิดีโอก่อนค้นหา");
       return;
     }
 
@@ -163,12 +182,21 @@ export default function DashboardPage() {
     setIsContextExpanded(false);
 
     try {
-      const res = await apiClient.searchMoments(q, workspace.selectedVideo.id, 5, searchProfile, controller.signal);
+      const topK = searchScope === "all" ? 8 : 5;
+      const res = await apiClient.searchMoments(
+        q,
+        videoId,
+        topK,
+        searchProfile,
+        controller.signal,
+        searchScope
+      );
       if (requestId !== searchRequestIdRef.current) return;
       setSearchResult(res);
 
       if (res.moments && res.moments.length > 0) {
         const first = res.moments[0];
+        switchVideoForMoment(first);
         setActiveMoment(first);
         setActiveMomentKey(momentIdentity(first));
         triggerSeek(first.t_start);
@@ -186,6 +214,7 @@ export default function DashboardPage() {
   };
 
   const handleSelectMoment = (m: MomentItem) => {
+    switchVideoForMoment(m);
     setActiveMoment(m);
     setActiveMomentKey(momentIdentity(m));
     triggerSeek(m.t_start);
@@ -195,10 +224,12 @@ export default function DashboardPage() {
   };
 
   const handleExpandContext = (m: MomentItem) => {
+    const targetVideo = switchVideoForMoment(m);
     setActiveMoment(m);
     setActiveMomentKey(momentIdentity(m));
     const start = m.context_t_start ?? Math.max(0, m.t_start - 2);
-    const end = m.context_t_end ?? Math.min(workspace.selectedVideo?.duration_sec || m.t_end + 2, m.t_end + 2);
+    const maxDur = targetVideo?.duration_sec || workspace.selectedVideo?.duration_sec || m.t_end + 2;
+    const end = m.context_t_end ?? Math.min(maxDur, m.t_end + 2);
     triggerSeek(start);
     setHighlightInterval([start, end]);
     setIsContextExpanded(true);
@@ -228,6 +259,21 @@ export default function DashboardPage() {
     triggerSeek(time);
     setHighlightInterval([time, Math.min(workspace.selectedVideo?.duration_sec || time + 4, time + 4.0)]);
   };
+
+  const activeVideoId = workspace.selectedVideo?.id;
+  const activeHeatmap = useMemo(() => {
+    if (searchResult?.scope === "all" && activeVideoId) {
+      return searchResult.heatmaps_by_video?.[activeVideoId] ?? [];
+    }
+    return searchResult?.timeline_heatmap || [];
+  }, [searchResult, activeVideoId]);
+
+  const activeVideoMoments = useMemo(() => {
+    if (searchResult?.scope === "all" && activeVideoId) {
+      return (searchResult.moments || []).filter((m) => m.video_id === activeVideoId);
+    }
+    return searchResult?.moments || [];
+  }, [searchResult, activeVideoId]);
 
   const mappedWarnings = useMemo(
     () => uniqueWarnings(searchResult?.warnings || []),
@@ -268,6 +314,9 @@ export default function DashboardPage() {
             isSearching={isSearching}
             searchProfile={searchProfile}
             onSearchProfileChange={setSearchProfile}
+            searchScope={searchScope}
+            onSearchScopeChange={setSearchScope}
+            videoCount={workspace.videos.length}
             videoId={workspace.selectedVideo?.id}
             searchInputRef={searchInputRef}
             recentQueries={recentQueries}
@@ -300,8 +349,8 @@ export default function DashboardPage() {
               seekTime={seekTime}
               seekSeq={seekSeq}
               highlightInterval={highlightInterval}
-              heatmapData={searchResult?.timeline_heatmap || []}
-              moments={searchResult?.moments || []}
+              heatmapData={activeHeatmap}
+              moments={activeVideoMoments}
               keyframeRecords={workspace.keyframeRecords}
               fps={workspace.selectedVideo.fps || 25}
               isCinemaMode={isCinemaMode}
@@ -332,6 +381,8 @@ export default function DashboardPage() {
             selectedVideo={workspace.selectedVideo}
             searchQuery={searchQuery}
             hasSearched={searchResult !== null}
+            searchScope={searchResult?.scope ?? searchScope}
+            searchedVideosCount={searchResult?.searched_videos_count}
             activeMoment={activeMoment}
             onSelectMoment={handleSelectMoment}
             onExpandContext={handleExpandContext}

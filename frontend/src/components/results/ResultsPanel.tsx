@@ -28,12 +28,15 @@ import { VideoQAPanel } from "@/components/rag/VideoQAPanel";
 import { SearchEmptyState } from "@/components/search/SearchEmptyState";
 import { SceneCaptionsList } from "./SceneCaptionsList";
 import { useLanguage } from "@/lib/language";
+import { momentIdentity } from "@/lib/ui";
 
 interface ResultsPanelProps {
   moments: MomentItem[];
   selectedVideo: VideoMetadata | null;
   searchQuery: string;
   hasSearched?: boolean;
+  searchScope?: "video" | "all";
+  searchedVideosCount?: number;
   activeMoment: MomentItem | null;
   onSelectMoment: (moment: MomentItem) => void;
   onExpandContext?: (moment: MomentItem) => void;
@@ -59,6 +62,8 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({
   selectedVideo,
   searchQuery,
   hasSearched = false,
+  searchScope = "video",
+  searchedVideosCount,
   activeMoment,
   onSelectMoment,
   onExpandContext,
@@ -97,10 +102,15 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({
   useEffect(() => {
     void fetchScenes();
     setTargetSceneId(null);
-    setExpandedContextIndices(new Set());
   }, [selectedVideo?.id]);
 
+  useEffect(() => {
+    setExpandedContextIndices(new Set());
+    setExpandedDetails(new Set());
+  }, [moments]);
+
   const findMatchingScene = (m: MomentItem): SceneCaptionItem | null => {
+    if (m.video_id && selectedVideo?.id && m.video_id !== selectedVideo.id) return null;
     if (!scenes || scenes.length === 0) return null;
     const mid = (m.t_start + m.t_end) / 2;
     const enclosing = scenes.find((s) => s.t_start <= mid && mid <= s.t_end);
@@ -198,10 +208,11 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({
 
   const handleExportSingle = async (e: React.MouseEvent, m: MomentItem, idx: number) => {
     e.stopPropagation();
-    if (!selectedVideo?.id) return;
+    const targetVideoId = m.video_id || selectedVideo?.id;
+    if (!targetVideoId) return;
     setExportingIndex(idx);
     try {
-      const res = await apiClient.exportClip(selectedVideo.id, m.t_start, m.t_end);
+      const res = await apiClient.exportClip(targetVideoId, m.t_start, m.t_end);
       if (res && res.download_url) {
         const a = document.createElement("a");
         a.href = apiClient.getDownloadUrl(res.download_url);
@@ -218,12 +229,14 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({
   };
 
   const handleExportAll = async () => {
-    if (!selectedVideo?.id || moments.length === 0) return;
+    if (moments.length === 0) return;
     setIsExportingAll(true);
     for (let i = 0; i < moments.length; i++) {
       const m = moments[i];
+      const targetVideoId = m.video_id || selectedVideo?.id;
+      if (!targetVideoId) continue;
       try {
-        const res = await apiClient.exportClip(selectedVideo.id, m.t_start, m.t_end);
+        const res = await apiClient.exportClip(targetVideoId, m.t_start, m.t_end);
         if (res && res.download_url) {
           const a = document.createElement("a");
           a.href = apiClient.getDownloadUrl(res.download_url);
@@ -311,7 +324,11 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({
               {t("results.found")} {moments.length} {t("results.momentsCount")}
             </h3>
             <p className="text-xs text-[var(--muted)] line-clamp-1">
-              {t("results.searchIn")} "{searchQuery || t("results.allActions")}" {t("results.inVideo")} {selectedVideo?.filename || t("results.videoFallback")} · {t("results.rankedBy")}
+              {searchScope === "all"
+                ? language === "th"
+                  ? `${t("results.searchIn")} "${searchQuery || t("results.allActions")}" จาก ${searchedVideosCount ?? 0} วิดีโอ · ${t("results.rankedBy")}`
+                  : `${t("results.searchIn")} "${searchQuery || t("results.allActions")}" across ${searchedVideosCount ?? 0} videos · ${t("results.rankedBy")}`
+                : `${t("results.searchIn")} "${searchQuery || t("results.allActions")}" ${t("results.inVideo")} ${selectedVideo?.filename || t("results.videoFallback")} · ${t("results.rankedBy")}`}
             </p>
           </div>
 
@@ -322,15 +339,18 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({
             ) : (
               moments.map((m, idx) => {
                 const isActive =
-                  activeMoment?.t_start === m.t_start && activeMoment?.t_end === m.t_end;
+                  activeMoment !== null && momentIdentity(activeMoment) === momentIdentity(m);
                 const scorePct = Math.round((m.score || 0.85) * 100);
                 const isExpanded = expandedDetails.has(idx);
                 const isContextExpanded = expandedContextIndices.has(idx);
                 const matchedScene = findMatchingScene(m);
+                const showVideoBadge = Boolean(
+                  m.video_filename && (searchScope === "all" || (m.video_id && m.video_id !== selectedVideo?.id))
+                );
 
                 return (
                   <div
-                    key={`${m.t_start}-${m.t_end}-${idx}`}
+                    key={`${momentIdentity(m)}-${idx}`}
                     onClick={() => onSelectMoment(m)}
                     className={`app-panel p-3.5 rounded-2xl border transition-all cursor-pointer group flex flex-col gap-2 ${
                       isActive
@@ -360,6 +380,15 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({
 
                       {/* Moment Information */}
                       <div className="flex-1 min-w-0 flex flex-col gap-1.5">
+                        {showVideoBadge && (
+                          <span
+                            title={m.video_filename ?? undefined}
+                            className="inline-flex items-center gap-1 self-start max-w-full rounded-md border border-[var(--line)] bg-[var(--bg)] px-2 py-0.5 text-[10px] font-medium text-[var(--text)]"
+                          >
+                            <Film className="w-3 h-3 text-[var(--accent)] flex-shrink-0" />
+                            <span className="truncate">{m.video_filename}</span>
+                          </span>
+                        )}
                         <div className="flex items-center justify-between">
                           <span className="font-mono font-bold text-sm text-[var(--text)]">
                             {formatSeconds(m.t_start)} – {formatSeconds(m.t_end)}
@@ -466,7 +495,13 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({
                             <span>{t("results.contextWindow")}</span>
                           </div>
                           <span className="font-mono text-[10px] text-[var(--text)] bg-[var(--panel)] px-2 py-0.5 rounded-md border border-[var(--line)] font-medium">
-                            {formatSeconds(m.context_t_start ?? Math.max(0, m.t_start - 2))} – {formatSeconds(m.context_t_end ?? Math.min(selectedVideo?.duration_sec || m.t_end + 2, m.t_end + 2))}
+                            {formatSeconds(m.context_t_start ?? Math.max(0, m.t_start - 2))} –{" "}
+                            {formatSeconds(
+                              m.context_t_end ??
+                                (m.video_id && m.video_id !== selectedVideo?.id
+                                  ? m.t_end + 2
+                                  : Math.min(selectedVideo?.duration_sec || m.t_end + 2, m.t_end + 2))
+                            )}
                           </span>
                         </div>
 

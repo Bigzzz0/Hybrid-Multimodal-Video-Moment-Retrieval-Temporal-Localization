@@ -31,6 +31,9 @@ class YoloTrackingService:
     def __init__(self, model: Any = None, model_path: Optional[str] = None) -> None:
         self.model: Any = model
         self.model_path: str = str(model_path or settings.YOLO_MODEL_PATH)
+        self._tail_observations: List[TrackObservation] = []
+        self._last_video_path: Optional[str] = None
+        self._last_chunk_end: float = 0.0
 
     def load(self) -> None:
         if self.model is not None:
@@ -88,6 +91,20 @@ class YoloTrackingService:
 
             if request.reset_tracker:
                 self._reset_tracker_state()
+                self._tail_observations = []
+                self._last_video_path = None
+                self._last_chunk_end = 0.0
+
+            is_contiguous = (
+                not request.reset_tracker
+                and self._last_video_path == str(request.video_path)
+                and abs(t_start - self._last_chunk_end) <= 1.0
+            )
+            tail_obs = (
+                [o for o in self._tail_observations if (t_start - 15.0) <= o.t_sec < t_start]
+                if is_contiguous
+                else []
+            )
 
             samples: List[YoloKeypointSample] = []
             observations: List[TrackObservation] = []
@@ -194,7 +211,23 @@ class YoloTrackingService:
                         break
                 frame_idx = next_frame
 
-            kinematic_events, _ = analyze_chunk_kinematics(observations, chunk_t_start=t_start)
+            combined_obs = [*tail_obs, *observations]
+            effective_chunk_start = (
+                min([o.t_sec for o in tail_obs] + [t_start])
+                if tail_obs
+                else t_start
+            )
+            kinematic_events, _ = analyze_chunk_kinematics(combined_obs, chunk_t_start=effective_chunk_start)
+            # Keep only events active inside this chunk interval so tail-only past events aren't re-emitted.
+            kinematic_events = [
+                ev for ev in kinematic_events if float(ev.t_end) >= (t_start - 0.5)
+            ]
+            self._tail_observations = [
+                o for o in combined_obs if o.t_sec >= (t_end - 15.0)
+            ]
+            self._last_video_path = str(request.video_path)
+            self._last_chunk_end = t_end
+
             return YoloTrackChunkResponse(
                 samples=samples,
                 kinematic_events=kinematic_events,

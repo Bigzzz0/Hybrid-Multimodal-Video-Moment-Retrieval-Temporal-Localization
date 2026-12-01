@@ -581,6 +581,74 @@ class HybridMomentSearchEngine:
             return np.zeros_like(signal, dtype=np.float32)
         return np.clip((signal - lo) / (hi - lo), 0.0, 1.0).astype(np.float32)
 
+    def _encode_query_vector(
+        self,
+        query: str,
+        release_after: bool = False,
+    ) -> Tuple[List[Tuple[str, float]], np.ndarray]:
+        """Encode expanded query variants once into a unit-normalized SigLIP2 vector."""
+        variants = query_expander.get_query_variants(query)
+        vectors: List[np.ndarray] = []
+        weights: List[float] = []
+        if hasattr(self.text_encoder, "encode_texts"):
+            encoded_variants = self.text_encoder.encode_texts(
+                [text for text, _ in variants],
+                release_after=release_after,
+            )
+        else:
+            encoded_variants = [self.text_encoder.encode_text(text) for text, _ in variants]
+            if release_after and callable(getattr(self.text_encoder, "unload", None)):
+                self.text_encoder.unload()
+        for (_, weight), encoded in zip(variants, encoded_variants):
+            vector = np.asarray(encoded, dtype=np.float32)
+            vector /= max(1e-8, float(np.linalg.norm(vector)))
+            vectors.append(vector)
+            weights.append(float(weight))
+        qvec = np.average(np.stack(vectors), axis=0, weights=np.asarray(weights))
+        qvec /= max(1e-8, float(np.linalg.norm(qvec)))
+        return variants, qvec
+
+    def _load_video_frames_projected(self, video_id: str) -> List[Dict[str, Any]]:
+        """Load frames for one video using Arrow column projection when available."""
+        cols = ["id", "video_id", "scene_id", "timestamp", "frame_path", "siglip2_vector", "transition_energy"]
+        table = db_manager.get_table("video_frames_v2")
+        try:
+            search = table.search().where(f"video_id = '{video_id}'")
+            if hasattr(search, "select"):
+                search = search.select(cols)
+            rows = search.limit(200000).to_list()
+        except Exception:
+            rows = self._rows(table, f"video_id = '{video_id}'", 200000)
+        dim = int(settings.SIGLIP2_EMBEDDING_DIM)
+        return [
+            frame for frame in rows
+            if frame.get("siglip2_vector") is not None and len(frame.get("siglip2_vector")) == dim
+        ]
+
+    def _is_video_compatible_v2(self, target: Dict[str, Any]) -> bool:
+        """Check whether an indexed video satisfies the active v2 visual index contract."""
+        vid = str(target.get("id") or "")
+        if not vid:
+            return False
+        target_index_version = str(target.get("visual_index_version") or "")
+        if target_index_version and target_index_version != settings.VISUAL_INDEX_VERSION:
+            return False
+        if not target_index_version:
+            try:
+                legacy_rows = self._rows(db_manager.get_table("video_frames"), f"video_id = '{vid}'", 1)
+                if legacy_rows:
+                    return False
+            except Exception:
+                pass
+        return True
+
+    @staticmethod
+    def _cap_heatmap(values: List[float], max_bins: int = 600) -> List[float]:
+        if len(values) <= max_bins or max_bins <= 0:
+            return values
+        idx = np.linspace(0, len(values) - 1, max_bins).round().astype(int).tolist()
+        return [values[i] for i in idx]
+
     def search_moments(self, query: str, video_id: str, top_k: int = 5, profile: str = "fast") -> SearchResponse:
         started = time.monotonic()
         profile = profile if profile in {"fast", "accurate"} else "fast"
@@ -634,26 +702,8 @@ class HybridMomentSearchEngine:
                                   latency_ms=round((time.monotonic() - started) * 1000, 2), top_k=top_k,
                                   profile=profile, calibrated=False, index_version=settings.VISUAL_INDEX_VERSION, warnings=warnings)
 
-        variants = query_expander.get_query_variants(query)
         siglip_started = time.monotonic()
-        vectors: List[np.ndarray] = []
-        weights: List[float] = []
-        if hasattr(self.text_encoder, "encode_texts"):
-            encoded_variants = self.text_encoder.encode_texts(
-                [text for text, _ in variants],
-                release_after=profile == "accurate",
-            )
-        else:
-            encoded_variants = [self.text_encoder.encode_text(text) for text, _ in variants]
-            if profile == "accurate" and callable(getattr(self.text_encoder, "unload", None)):
-                self.text_encoder.unload()
-        for (_, weight), encoded in zip(variants, encoded_variants):
-            vector = np.asarray(encoded, dtype=np.float32)
-            vector /= max(1e-8, float(np.linalg.norm(vector)))
-            vectors.append(vector)
-            weights.append(float(weight))
-        qvec = np.average(np.stack(vectors), axis=0, weights=np.asarray(weights))
-        qvec /= max(1e-8, float(np.linalg.norm(qvec)))
+        variants, qvec = self._encode_query_vector(query, release_after=(profile == "accurate"))
         matrix = np.asarray([frame["siglip2_vector"] for frame in frames], dtype=np.float32)
         matrix /= np.maximum(np.linalg.norm(matrix, axis=1, keepdims=True), 1e-8)
         cosine = matrix @ qvec
@@ -952,6 +1002,466 @@ class HybridMomentSearchEngine:
                               caption_fallback_used=caption_fallback_used,
                               online_verifier_used=verifier_variant.model_id in models_used and profile == "accurate",
                               online_verifier_model_id=verifier_variant.model_id if verifier_variant.model_id in models_used else None)
+
+    def search_all_videos(self, query: str, top_k: int = 5, profile: str = "fast") -> SearchResponse:
+        """Search all compatible v2 indexed videos once per query and rank globally."""
+        started = time.monotonic()
+        profile = profile if profile in {"fast", "accurate"} else "fast"
+        top_k = max(1, min(int(top_k), 20))
+        warnings: List[str] = []
+        stage_latency_ms: Dict[str, float] = {}
+        models_used: List[str] = [settings.SIGLIP2_MODEL_ID]
+        models_attempted: List[str] = [settings.SIGLIP2_MODEL_ID]
+        strategy_used = "fast"
+        cache_hits: Dict[str, bool] = {}
+        cascade_path: List[str] = []
+        stage_status: Dict[str, str] = {}
+        planner_version = ""
+        accurate_deadline = started + float(settings.ACCURATE_MAX_SECONDS) if profile == "accurate" else None
+
+        all_videos = self._rows(db_manager.get_table("videos"), None, 5000)
+        compatible_videos: List[Dict[str, Any]] = []
+        legacy_skipped = 0
+        for vid_row in all_videos:
+            if self._is_video_compatible_v2(vid_row):
+                compatible_videos.append(vid_row)
+            else:
+                legacy_skipped += 1
+        if legacy_skipped > 0:
+            warnings.append("partial_legacy_skipped")
+
+        if not compatible_videos:
+            warnings.append("no_compatible_videos")
+            return SearchResponse(
+                query=query,
+                video_id="__all__",
+                scope="all",
+                searched_videos_count=0,
+                moments=[],
+                timeline_heatmap=[],
+                heatmaps_by_video={},
+                total_duration=0.0,
+                latency_ms=round((time.monotonic() - started) * 1000, 2),
+                top_k=top_k,
+                profile=profile,
+                calibrated=False,
+                index_version=settings.VISUAL_INDEX_VERSION,
+                warnings=warnings,
+            )
+
+        siglip_started = time.monotonic()
+        variants, qvec = self._encode_query_vector(query, release_after=(profile == "accurate"))
+        stage_latency_ms["siglip"] = round((time.monotonic() - siglip_started) * 1000, 2)
+        stage_status["siglip"] = "success"
+        if profile == "accurate":
+            cascade_path.extend(["siglip:success", "siglip:unloaded"])
+
+        variant_query = " ".join(text for text, _ in variants)
+        calibration_available = self._load_calibration() is not None
+        if not calibration_available:
+            warnings.append("calibration_missing")
+
+        video_contexts: Dict[str, Dict[str, Any]] = {}
+        global_candidates: List[Dict[str, Any]] = []
+        searched_count = 0
+        global_vis_peak = 0.0
+
+        for vid_row in compatible_videos:
+            vid = str(vid_row.get("id") or "")
+            if not vid:
+                continue
+            frames = self._load_video_frames_projected(vid)
+            if not frames:
+                continue
+            searched_count += 1
+            duration = max(0.0, float(vid_row.get("duration_sec", 0.0)))
+            filename = str(vid_row.get("filename") or vid)
+
+            matrix = np.asarray([frame["siglip2_vector"] for frame in frames], dtype=np.float32)
+            matrix /= np.maximum(np.linalg.norm(matrix, axis=1, keepdims=True), 1e-8)
+            cosine = matrix @ qvec
+            visual_relevance = np.clip((cosine + 1.0) / 2.0, 0.0, 1.0)
+            del matrix
+
+            scenes = self._rows(db_manager.get_table("scenes_v2"), f"video_id = '{vid}'", 10000)
+            scene_by_id = {str(sc.get("id")): sc for sc in scenes}
+            try:
+                all_artifact_captions = vlm_artifact_store.caption_rows(vid, settings.CAPTION_PRIMARY_BACKEND)
+                if not all_artifact_captions and settings.CAPTION_FALLBACK_BACKEND:
+                    all_artifact_captions = vlm_artifact_store.caption_rows(vid, settings.CAPTION_FALLBACK_BACKEND)
+            except Exception:
+                all_artifact_captions = []
+            all_caption_by_scene = {str(r.get("id")): str(r.get("caption", "") or "") for r in all_artifact_captions}
+            caption_rows = self._caption_rows(variant_query, vid)
+            caption_text_by_scene = {str(r.get("id")): str(r.get("caption", "") or "") for r in caption_rows}
+
+            caption_by_scene: Dict[str, float] = {}
+            object_by_scene: Dict[str, float] = {}
+            for row in caption_rows:
+                sid = str(row.get("id"))
+                sc_score = float(row.get("_score", row.get("score", 0.0)) or 0.0)
+                if sc_score <= 0.0:
+                    sc_score = _lexical_score(str(row.get("caption", "")), query)
+                caption_by_scene[sid] = max(caption_by_scene.get(sid, 0.0), sc_score)
+                obj_score = float(row.get("_object_score", 0.0) or 0.0)
+                if obj_score > 0.0:
+                    object_by_scene[sid] = max(object_by_scene.get(sid, 0.0), obj_score)
+
+            caption_relevance = np.asarray([caption_by_scene.get(str(f.get("scene_id")), 0.0) for f in frames], dtype=np.float32)
+            object_relevance = np.asarray([object_by_scene.get(str(f.get("scene_id")), 0.0) for f in frames], dtype=np.float32)
+            triage_relevance = self._d1_triage_frame_scores(vid, query, frames)
+
+            # Extract proposals strictly from unnormalized visual_relevance (+ tiny timestamp collapse)
+            # so per-video min-max or RRF normalization cannot inflate unrelated videos.
+            raw_by_ts: Dict[float, float] = {}
+            vis_by_ts: Dict[float, float] = {}
+            cap_by_ts: Dict[float, float] = {}
+            trans_by_ts: Dict[float, float] = {}
+            slim_frames: List[Dict[str, Any]] = []
+
+            for f_idx, (frame, vis) in enumerate(zip(frames, visual_relevance)):
+                ts = float(frame.get("timestamp", 0.0))
+                vis_f = float(vis)
+                cap_f = float(caption_relevance[f_idx])
+                tri_f = float(triage_relevance[f_idx]) if len(triage_relevance) > f_idx else 0.0
+                obj_f = float(object_relevance[f_idx])
+                raw_sig = float(np.clip(vis_f + 0.08 * tri_f + 0.08 * max(cap_f, obj_f), 0.0, 1.0))
+
+                raw_by_ts[ts] = max(raw_by_ts.get(ts, -1.0), raw_sig)
+                vis_by_ts[ts] = max(vis_by_ts.get(ts, -1.0), vis_f)
+                cap_by_ts[ts] = max(cap_by_ts.get(ts, -1.0), cap_f)
+                trans_by_ts[ts] = float(frame.get("transition_energy", 0.0) or 0.0)
+                slim_frames.append({
+                    "id": frame.get("id"),
+                    "video_id": vid,
+                    "scene_id": frame.get("scene_id"),
+                    "timestamp": ts,
+                    "frame_path": frame.get("frame_path"),
+                })
+
+            axis, raw_timeline = self.smoother.smooth_timeline(
+                duration,
+                list(raw_by_ts.items()),
+                sigma=settings.TEMPORAL_GAUSSIAN_SIGMA,
+                resolution_hz=2,
+                use_multiscale=False,
+            )
+            display_timeline = self._normalize_display(raw_timeline)
+            transition_timeline = (
+                np.interp(axis, sorted(trans_by_ts), [trans_by_ts[t] for t in sorted(trans_by_ts)])
+                if trans_by_ts
+                else np.zeros_like(axis)
+            )
+            boundaries = [0.0, duration]
+            for sc in scenes:
+                boundaries.extend([float(sc.get("t_start", 0.0)), float(sc.get("t_end", duration))])
+            candidates = self.boundary_extractor.extract_multiscale_proposals(
+                axis,
+                display_timeline,
+                raw_scores=raw_timeline,
+                transition_energy=transition_timeline,
+                scene_boundaries=sorted(set(boundaries)),
+                z_thresh=settings.BOUNDARY_Z_THRESHOLD,
+                min_peak_drop=settings.BOUNDARY_MIN_PEAK_DROP,
+            )
+
+            video_peak = float(np.max(visual_relevance)) if len(visual_relevance) else 0.0
+            global_vis_peak = max(global_vis_peak, video_peak)
+
+            raw_heatmap = (
+                [round(float(display_timeline[min(len(display_timeline) - 1, int(sec * 2))]), 4) for sec in range(max(0, int(np.ceil(duration))))]
+                if len(display_timeline)
+                else []
+            )
+
+            video_contexts[vid] = {
+                "filename": filename,
+                "filepath": str(vid_row.get("filepath", "")),
+                "duration": duration,
+                "frames": slim_frames,
+                "vis_by_ts": vis_by_ts,
+                "cap_by_ts": cap_by_ts,
+                "scene_by_id": scene_by_id,
+                "caption_text_by_scene": caption_text_by_scene,
+                "all_caption_by_scene": all_caption_by_scene,
+                "all_artifact_captions": all_artifact_captions,
+                "caption_rows": caption_rows,
+                "raw_heatmap": self._cap_heatmap(raw_heatmap, 600),
+                "video_peak": video_peak,
+            }
+
+            frame_ts_arr = np.asarray([sf["timestamp"] for sf in slim_frames], dtype=np.float32)
+            for cand in candidates:
+                c_start = float(cand.get("t_start", 0.0))
+                c_end = float(cand.get("t_end", 0.0))
+                mask = (frame_ts_arr >= c_start - 0.5) & (frame_ts_arr <= c_end + 0.5)
+                if not np.any(mask):
+                    nearest_idx = int(np.argmin(np.abs(frame_ts_arr - (c_start + c_end) / 2.0)))
+                    mask = np.zeros(len(slim_frames), dtype=bool)
+                    mask[nearest_idx] = True
+
+                vis_interval = float(np.max(visual_relevance[mask]))
+                tri_interval = float(np.max(triage_relevance[mask])) if len(triage_relevance) else 0.0
+                cap_obj_interval = float(np.max(np.maximum(caption_relevance[mask], object_relevance[mask])))
+                comparable_score = float(np.clip(vis_interval + 0.08 * tri_interval + 0.08 * cap_obj_interval, 0.0, 1.0))
+
+                cand["_video_id"] = vid
+                cand["_video_filename"] = filename
+                cand["score"] = comparable_score
+                cand["rank_score"] = comparable_score
+                cand["fast_score"] = comparable_score
+                global_candidates.append(cand)
+
+        if searched_count == 0:
+            warnings.append("no_compatible_videos")
+            return SearchResponse(
+                query=query,
+                video_id="__all__",
+                scope="all",
+                searched_videos_count=0,
+                moments=[],
+                timeline_heatmap=[],
+                heatmaps_by_video={},
+                total_duration=0.0,
+                latency_ms=round((time.monotonic() - started) * 1000, 2),
+                top_k=top_k,
+                profile=profile,
+                calibrated=calibration_available,
+                index_version=settings.VISUAL_INDEX_VERSION,
+                warnings=warnings,
+            )
+
+        global_candidates.sort(key=lambda c: (-float(c.get("rank_score", 0.0)), float(c.get("t_start", 0.0))))
+        if not global_candidates:
+            warnings.append("no_candidates")
+
+        pool = global_candidates[: max(top_k * 4, 24)]
+        verifier_variant = get_variant(settings.VLM_VERIFIER_BACKEND)
+
+        if profile == "accurate" and pool:
+            route_info = query_router.route(query)
+            planner_version = str(route_info.get("planner_version", "caption-cascade-v1"))
+            verify_limit = max(1, min(int(settings.ACCURATE_VERIFY_TOP_K), len(pool)))
+            head = pool[:verify_limit]
+
+            # Group top candidates by video_id because CapRLQ6VisualReranker.verify()
+            # binds one decoder/cache key per video.
+            groups_order: List[str] = []
+            groups_by_vid: Dict[str, List[Dict[str, Any]]] = {}
+            for cand in head:
+                cvid = str(cand["_video_id"])
+                if cvid not in groups_by_vid:
+                    groups_order.append(cvid)
+                    groups_by_vid[cvid] = []
+                groups_by_vid[cvid].append(cand)
+
+            verifier_started = time.monotonic()
+            models_attempted.append(verifier_variant.model_id)
+            verified_head: List[Dict[str, Any]] = []
+            for g_idx, gvid in enumerate(groups_order):
+                remaining_budget = max(0.0, accurate_deadline - time.monotonic()) if accurate_deadline else 0.0
+                if remaining_budget < float(settings.ACCURATE_MIN_REMAINING_SECONDS):
+                    warnings.append("accurate_partial_budget")
+                    verified_head.extend(groups_by_vid[gvid])
+                    continue
+                ctx = video_contexts[gvid]
+                verifier_frames = [{"_video_path": ctx["filepath"]}] + ctx["frames"]
+                video_fingerprint = grounding_orchestrator._video_fingerprint(gvid)
+                v_out = vlm_verifier.verify(
+                    groups_by_vid[gvid],
+                    verifier_frames,
+                    query,
+                    budget_seconds=remaining_budget,
+                    semantic_requirements=list(route_info.get("semantic_requirements", [])),
+                    release_after=(g_idx == len(groups_order) - 1),
+                    video_id=gvid,
+                    video_fingerprint=video_fingerprint,
+                    limit_override=len(groups_by_vid[gvid]),
+                )
+                verified_head.extend(v_out)
+                warnings.extend(vlm_verifier.last_warnings)
+                cache_hits.update({f"caprl_q6:{k}": v for k, v in vlm_verifier.last_cache_hits.items()})
+
+            pool = verified_head + pool[verify_limit:]
+            stage_latency_ms["caprl_q6"] = round((time.monotonic() - verifier_started) * 1000, 2)
+            has_vlm_evidence = any("verifier_confidence" in item for item in pool)
+            stage_status["caprl_q6"] = "verified" if has_vlm_evidence else "unavailable"
+            cascade_path.extend(["caprl_q6:verified" if has_vlm_evidence else "caprl_q6:unavailable", "caprl_q6:unloaded"])
+            if has_vlm_evidence:
+                strategy_used = "caprl_q6"
+                if verifier_variant.model_id not in models_used:
+                    models_used.append(verifier_variant.model_id)
+                warnings.append("caprl_q6_verified" if any(bool(item.get("action_present")) for item in verified_head) else "caprl_q6_rejected")
+
+            for cand in pool:
+                base = float(cand.get("fast_score", cand.get("score", 0.0)))
+                has_vlm = "verifier_confidence" in cand
+                fused_score = self._fuse_accurate_score(
+                    base,
+                    0.0,
+                    float(cand["verifier_confidence"]) if has_vlm else None,
+                    bool(cand.get("action_present", False)),
+                )
+                cand["score"] = fused_score
+                cand["rank_score"] = fused_score
+
+        scored: List[Tuple[float, Dict[str, Any]]] = []
+        threshold: Optional[float] = None
+        for cand in pool:
+            rank_score = float(cand.get("rank_score", cand.get("score", 0.0)))
+            display_score = float(np.clip(cand.get("score", 0.0), 0.0, 1.0))
+            probability, calibrated, artifact_threshold = self._probability(rank_score, display_score)
+            threshold = artifact_threshold if artifact_threshold is not None else threshold
+            cand["probability"] = probability
+            cand["calibrated"] = calibrated
+            scored.append((probability, cand))
+
+        if threshold is not None and scored and max(score for score, _ in scored) < threshold:
+            warnings.append("no_match")
+            scored = []
+
+        # Group overlapping proposals strictly per-video so intervals across cameras never merge.
+        by_video_scored: Dict[str, List[Tuple[float, Dict[str, Any]]]] = {}
+        for item in scored:
+            vid = str(item[1].get("_video_id") or "")
+            by_video_scored.setdefault(vid, []).append(item)
+
+        grouped_all: List[Tuple[float, Dict[str, Any]]] = []
+        occurrence_by_key: Dict[Tuple[str, float, float], int] = {}
+        for vid, items in by_video_scored.items():
+            grouped = self._group_candidates(items)
+            for occ_idx, (_, cand) in enumerate(
+                sorted(grouped, key=lambda pair: (float(pair[1].get("t_start", 0.0)), float(pair[1].get("t_end", 0.0)))),
+                start=1,
+            ):
+                occurrence_by_key[(vid, float(cand.get("t_start", 0.0)), float(cand.get("t_end", 0.0)))] = occ_idx
+            grouped_all.extend(grouped)
+
+        grouped_all.sort(
+            key=lambda pair: (
+                0 if pair[1].get("action_present") is True else 1 if pair[1].get("grounding_verified") else 2,
+                -pair[0],
+                str(pair[1].get("_video_id") or ""),
+                float(pair[1].get("t_start", 0.0)),
+            )
+        )
+
+        moments: List[MomentItem] = []
+        winning_vids: set[str] = set()
+        for probability, cand in grouped_all[:top_k]:
+            vid = str(cand.get("_video_id") or "")
+            vname = str(cand.get("_video_filename") or "")
+            winning_vids.add(vid)
+            ctx = video_contexts[vid]
+            v_frames = ctx["frames"]
+            duration = ctx["duration"]
+            start, end = float(cand["t_start"]), float(cand["t_end"])
+            timestamps = [ts for ts in ctx["vis_by_ts"] if start <= ts <= end]
+            nearest = min(v_frames, key=lambda f: abs(float(f.get("timestamp", 0.0)) - (start + end) / 2.0), default={})
+            visual = max((ctx["vis_by_ts"].get(ts, 0.0) for ts in timestamps), default=0.0)
+            caption = max((ctx["cap_by_ts"].get(ts, 0.0) for ts in timestamps), default=0.0)
+            verifier = float(cand.get("verifier_confidence", 0.0))
+            breakdown = {
+                "visual": round(float(visual), 4),
+                "caption": round(float(caption), 4),
+                "temporal": round(float(cand.get("score", 0.0)), 4),
+                "verifier": round(verifier, 4),
+                "sam": 0.0,
+            }
+            sid = str(nearest.get("scene_id") or "")
+            scene_caption = ctx["caption_text_by_scene"].get(sid, "") or ctx["all_caption_by_scene"].get(sid, "")
+            if not scene_caption and sid in ctx["scene_by_id"]:
+                scene_caption = str(ctx["scene_by_id"][sid].get("caption", "") or "")
+            if not scene_caption and ctx["all_artifact_captions"]:
+                midpoint = (start + end) / 2.0
+                match = next(
+                    (row for row in ctx["all_artifact_captions"] if float(row.get("t_start", 0.0)) <= midpoint <= float(row.get("t_end", duration))),
+                    None,
+                )
+                if match:
+                    scene_caption = str(match.get("caption", "") or "")
+
+            preview_text = scene_caption
+            if scene_caption:
+                try:
+                    cap_data = json.loads(scene_caption)
+                    if isinstance(cap_data, dict) and cap_data.get("summary"):
+                        preview_text = str(cap_data["summary"])
+                except Exception:
+                    pass
+
+            moments.append(
+                MomentItem(
+                    video_id=vid,
+                    video_filename=vname,
+                    t_start=start,
+                    t_end=end,
+                    score=round(float(probability), 4),
+                    raw_score=round(float(cand.get("rank_score", cand.get("score", 0.0))), 6),
+                    display_score=round(float(cand.get("score", 0.0)), 4),
+                    preview_frame_path=nearest.get("frame_path"),
+                    caption_preview=preview_text or None,
+                    caption_full=scene_caption or None,
+                    modality_breakdown=breakdown,
+                    occurrence_index=occurrence_by_key.get((vid, start, end), 0),
+                    context_t_start=round(float(cand.get("context_t_start", start)), 3),
+                    context_t_end=round(float(cand.get("context_t_end", end)), 3),
+                    grounding_evidence=list(cand.get("grounding_evidence", [])),
+                    verifier_evidence=(
+                        {
+                            "event_present": bool(cand.get("action_present", False)),
+                            "confidence": round(verifier, 4),
+                            "reason": str(cand.get("verifier_reason", "")),
+                            "model_id": verifier_variant.model_id,
+                            "raw_output": str(cand.get("verifier_raw_output", "")),
+                        }
+                        if "verifier_confidence" in cand
+                        else None
+                    ),
+                )
+            )
+
+        # Build compact heatmaps strictly for videos present in final moments
+        heatmaps_by_video: Dict[str, List[float]] = {}
+        denom_peak = max(global_vis_peak, 1e-6)
+        for vid in winning_vids:
+            ctx = video_contexts[vid]
+            scale = min(1.0, float(ctx["video_peak"]) / denom_peak)
+            heatmaps_by_video[vid] = [round(float(v) * scale, 4) for v in ctx["raw_heatmap"]]
+
+        top_vid = moments[0].video_id if moments else ""
+        top_heatmap = heatmaps_by_video.get(top_vid, []) if top_vid else []
+        top_duration = video_contexts[top_vid]["duration"] if top_vid and top_vid in video_contexts else 0.0
+
+        models_used = list(dict.fromkeys(models_used))
+        models_attempted = list(dict.fromkeys(models_attempted))
+        return SearchResponse(
+            query=query,
+            video_id="__all__",
+            scope="all",
+            searched_videos_count=searched_count,
+            moments=moments,
+            timeline_heatmap=top_heatmap,
+            heatmaps_by_video=heatmaps_by_video,
+            total_duration=round(float(top_duration), 2),
+            latency_ms=round((time.monotonic() - started) * 1000, 2),
+            top_k=top_k,
+            profile=profile,
+            calibrated=calibration_available,
+            index_version=settings.VISUAL_INDEX_VERSION,
+            warnings=list(dict.fromkeys(warnings)),
+            strategy_used=strategy_used,
+            models_used=models_used,
+            stage_latency_ms=stage_latency_ms,
+            cache_hits=cache_hits,
+            cascade_path=cascade_path,
+            models_attempted=models_attempted,
+            stage_status=stage_status,
+            planner_version=planner_version,
+            caption_status="mixed",
+            online_verifier_used=verifier_variant.model_id in models_used and profile == "accurate",
+            online_verifier_model_id=verifier_variant.model_id if verifier_variant.model_id in models_used else None,
+        )
 
 
 search_engine = HybridMomentSearchEngine()

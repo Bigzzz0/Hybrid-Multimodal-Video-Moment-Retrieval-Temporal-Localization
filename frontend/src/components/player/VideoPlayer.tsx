@@ -80,6 +80,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [groundingArtifact, setGroundingArtifact] = useState<any>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastTrackRef = useRef<string | null>(null);
+  const pendingSeekRef = useRef<number | null>(null);
+  const prevStreamUrlRef = useRef<string>(streamUrl);
 
   // Grounding track sync
   useEffect(() => {
@@ -119,14 +121,46 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   }, [groundingArtifact, maskEnabled]);
 
   // Handle external seek requests (supports repeat-clicking same timestamp via seekSeq)
+  // Run before the prevStreamUrlRef update below so same-render src + seekTime changes
+  // defer the seek until onLoadedMetadata instead of being wiped by browser reload.
   useEffect(() => {
-    if (seekTime !== null && seekTime !== undefined && videoRef.current) {
-      videoRef.current.currentTime = seekTime;
+    if (seekTime === null || seekTime === undefined || !videoRef.current) return;
+    const videoEl = videoRef.current;
+    const isSourceChanging = prevStreamUrlRef.current !== streamUrl;
+    if (isSourceChanging || (typeof videoEl.readyState === "number" && videoEl.readyState === 0)) {
+      pendingSeekRef.current = seekTime;
       setCurrentTime(seekTime);
-      Promise.resolve(videoRef.current.play?.()).catch(() => {});
-      setIsPlaying(true);
+      return;
     }
-  }, [seekTime, seekSeq]);
+    pendingSeekRef.current = null;
+    videoEl.currentTime = seekTime;
+    setCurrentTime(seekTime);
+    Promise.resolve(videoEl.play?.()).catch(() => {});
+    setIsPlaying(true);
+  }, [seekTime, seekSeq, streamUrl]);
+
+  // Reset transient player state when video source changes
+  useEffect(() => {
+    if (prevStreamUrlRef.current === streamUrl) return;
+    prevStreamUrlRef.current = streamUrl;
+    setIsLoopActive(false);
+    setGroundingArtifact(null);
+    lastTrackRef.current = null;
+    if (seekTime === null || seekTime === undefined) {
+      pendingSeekRef.current = null;
+      setCurrentTime(0);
+    }
+  }, [streamUrl, seekTime]);
+
+  const handleLoadedMetadata = () => {
+    if (pendingSeekRef.current === null || !videoRef.current) return;
+    const target = pendingSeekRef.current;
+    pendingSeekRef.current = null;
+    videoRef.current.currentTime = target;
+    setCurrentTime(target);
+    Promise.resolve(videoRef.current.play?.()).catch(() => {});
+    setIsPlaying(true);
+  };
 
   // Playback rate
   useEffect(() => {
@@ -278,6 +312,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         <video
           ref={videoRef}
           src={streamUrl}
+          onLoadedMetadata={handleLoadedMetadata}
           onTimeUpdate={handleTimeUpdate}
           onPlay={() => setIsPlaying(true)}
           onPause={() => setIsPlaying(false)}

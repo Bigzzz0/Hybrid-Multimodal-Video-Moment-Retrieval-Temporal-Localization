@@ -512,6 +512,44 @@ class ProgressiveIngestionManager:
             return d1_risk
         return fused_val
 
+    @staticmethod
+    def _merge_chunk_kinematic_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Deduplicate and merge matching (tag, track_id) events spanning adjacent chunk boundaries."""
+        if not events:
+            return []
+        ordered = sorted(
+            events,
+            key=lambda ev: (
+                str(ev.get("tag") or ""),
+                int(ev.get("track_id", -1)),
+                float(ev.get("t_start", 0.0)),
+            ),
+        )
+        merged: list[dict[str, Any]] = []
+        for ev in ordered:
+            cur = dict(ev)
+            if not merged:
+                merged.append(cur)
+                continue
+            prev = merged[-1]
+            same_key = (
+                str(prev.get("tag") or "") == str(cur.get("tag") or "")
+                and int(prev.get("track_id", -1)) == int(cur.get("track_id", -1))
+                and int(cur.get("track_id", -1)) >= 0
+            )
+            overlaps_or_touches = float(cur.get("t_start", 0.0)) <= float(prev.get("t_end", 0.0)) + 1.0
+            if same_key and overlaps_or_touches:
+                prev["t_start"] = min(float(prev.get("t_start", 0.0)), float(cur.get("t_start", 0.0)))
+                prev["t_end"] = max(float(prev.get("t_end", 0.0)), float(cur.get("t_end", 0.0)))
+                if float(cur.get("confidence", 0.0)) > float(prev.get("confidence", 0.0)):
+                    prev["confidence"] = float(cur.get("confidence", 0.0))
+                    prev["peak_timestamp"] = float(cur.get("peak_timestamp", prev.get("peak_timestamp", 0.0)))
+                    if cur.get("metrics"):
+                        prev["metrics"] = dict(cur["metrics"])
+            else:
+                merged.append(cur)
+        return sorted(merged, key=lambda ev: (float(ev.get("t_start", 0.0)), -float(ev.get("confidence", 0.0))))
+
     def _detect_scenes_with_yolo_chunks(
         self,
         video_id: str,
@@ -569,7 +607,7 @@ class ProgressiveIngestionManager:
                 )
             chunk_start = chunk_end
 
-        self._last_yolo_kinematic_events = all_kin_events
+        self._last_yolo_kinematic_events = self._merge_chunk_kinematic_events(all_kin_events)
 
         if not all_samples:
             return [], []

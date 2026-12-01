@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from app.core.config import settings
+from app.core.logger import logger
 from app.db.connection import db_manager
 from app.inference.vlm_registry import VLMVariant, get_variant
 
@@ -204,15 +205,26 @@ class VLMArtifactStore:
         Returns the number of jobs reconciled.
         """
         try:
-            rows = cls._rows("vlm_artifact_metadata_v1", "build_status IN ('running', 'pending')", 1000)
+            all_meta = cls._rows("vlm_artifact_metadata_v1", None, 1000)
         except Exception as e:
             logger.debug(f"reconcile_orphan_jobs query notice: {e}")
             return 0
 
+        rows = [
+            r for r in all_meta
+            if str(r.get("build_status") or r.get("status") or "") in {"running", "pending"}
+        ]
         reconciled = 0
         for row in rows:
+            row_id = str(row.get("id", "") or "")
             video_id = str(row.get("video_id", ""))
             backend = str(row.get("vlm_backend", ""))
+            if not video_id or not backend:
+                continue
+            try:
+                variant = get_variant(backend)
+            except ValueError:
+                continue
             expected = int(row.get("expected_count", 0) or 0)
             pending_ver = str(row.get("pending_artifact_version", "") or "")
             active_ver = str(row.get("active_artifact_version", "") or "")
@@ -221,7 +233,13 @@ class VLMArtifactStore:
             cap_rows = cls.caption_rows(video_id, backend, require_ready=False, artifact_version=ver)
             actual_count = len({str(r.get("id")) for r in cap_rows if r.get("id")})
 
-            variant = get_variant(backend)
+            # Remove legacy row ID if revision/version changed so it never duplicates on restart
+            if row_id and row_id != cls.metadata_id(video_id, variant.backend):
+                try:
+                    db_manager.get_table("vlm_artifact_metadata_v1").delete(f"id = '{row_id}'")
+                except Exception:
+                    pass
+
             if expected > 0 and actual_count >= expected:
                 logger.info(f"Self-healed completed orphan caption job for video {video_id} ({actual_count}/{expected}) -> ready")
                 cls.set_metadata(

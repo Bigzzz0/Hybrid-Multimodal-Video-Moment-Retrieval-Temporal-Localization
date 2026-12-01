@@ -1,5 +1,6 @@
+import re
 import pyarrow as pa
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import List, Optional, Dict, Any, Literal
 
 # ======================= Apache Arrow Schemas for LanceDB =======================
@@ -300,6 +301,8 @@ class VideoFrameItem(BaseModel):
 
 class MomentItem(BaseModel):
     backend: str = "siglip2"
+    video_id: Optional[str] = None
+    video_filename: Optional[str] = None
     modalities: List[str] = Field(default_factory=list)
     evidence: Dict[str, Any] = Field(default_factory=dict)
     t_start: float
@@ -325,9 +328,12 @@ class SearchResponse(BaseModel):
     dimension: int = 768
     accurate_checked: int = 0
     query: str
-    video_id: str
+    video_id: str = ""
+    scope: Literal["video", "all"] = "video"
+    searched_videos_count: int = 1
     moments: List[MomentItem]
     timeline_heatmap: List[float] # Normalized density scores sampled per second
+    heatmaps_by_video: Dict[str, List[float]] = Field(default_factory=dict)
     total_duration: float
     latency_ms: float
     top_k: int
@@ -350,12 +356,25 @@ class SearchResponse(BaseModel):
     online_verifier_used: bool = False
     online_verifier_model_id: Optional[str] = None
 
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
 class SearchQueryRequest(BaseModel):
     backend: Optional[Literal["gemma2", "siglip2"]] = None
     query: str
-    video_id: str
+    video_id: Optional[str] = None
+    scope: Literal["video", "all"] = "video"
     top_k: int = Field(default=5, ge=1, le=20)
     profile: Literal["fast", "accurate"] = "fast"
+
+    @field_validator("video_id")
+    @classmethod
+    def _check_video_id(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or value == "":
+            return None
+        if not _SAFE_ID_RE.match(value):
+            raise ValueError("Invalid video_id format")
+        return value
 
     class Config:
         extra = "ignore"
