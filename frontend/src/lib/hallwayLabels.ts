@@ -78,6 +78,51 @@ export const HALLWAY_ACTION_LABELS: Record<string, HallwayTagMeta> = {
     severity: "high",
     badgeClass: "border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300",
   },
+  physical_altercation: {
+    id: "physical_altercation",
+    labelTh: "ทะเลาะ / ทำร้ายร่างกาย",
+    labelEn: "Physical Altercation",
+    descTh: "การทำร้ายร่างกาย ชกต่อย ผลัก กระชาก หรือทุบทำลายทรัพย์สิน",
+    descEn: "Hitting, kicking, pushing, grappling, or assaulting another person",
+    severity: "critical",
+    badgeClass: "border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300",
+  },
+  weapon_or_threatening: {
+    id: "weapon_or_threatening",
+    labelTh: "อาวุธ / ท่าทางข่มขู่",
+    labelEn: "Weapon / Threatening",
+    descTh: "ถืออาวุธ ชี้วัตถุอันตราย ต้อนข่มขู่ หรือปล้นชิงทรัพย์",
+    descEn: "Holding a weapon, intimidating, or threatening victims",
+    severity: "critical",
+    badgeClass: "border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300",
+  },
+  altercation_proximity_burst: {
+    id: "altercation_proximity_burst",
+    labelTh: "ปะทะระยะประชิด (Kinematics)",
+    labelEn: "Altercation Burst",
+    descTh: "ตรวจพบการซ้อนทับระยะประชิดและแรงเหวี่ยงกลับทิศซ้ำระหว่างบุคคล",
+    descEn: "Sustained close-proximity box overlap with rapid direction reversals",
+    severity: "critical",
+    badgeClass: "border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300",
+  },
+  fire_or_explosion: {
+    id: "fire_or_explosion",
+    labelTh: "ไฟไหม้ / ควัน / ระเบิด",
+    labelEn: "Fire / Explosion",
+    descTh: "ตรวจพบเปลวไฟ กลุ่มควันหนา หรือแสงวาบจากการระเบิด/วางเพลิง",
+    descEn: "Visible fire, flames, dense smoke, or explosion flash",
+    severity: "critical",
+    badgeClass: "border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300",
+  },
+  fire_smoke_or_explosion: {
+    id: "fire_smoke_or_explosion",
+    labelTh: "เปลวไฟ / ควัน / ระเบิด",
+    labelEn: "Fire / Smoke / Explosion",
+    descTh: "ตัวตรวจจับเปลวไฟ กลุ่มควันหนา หรือเหตุเพลิงไหม้/ระเบิด",
+    descEn: "Fire, flames, smoke, or explosion detector",
+    severity: "critical",
+    badgeClass: "border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300",
+  },
   loitering_pacing: {
     id: "loitering_pacing",
     labelTh: "เดินวน / เตร็ดเตร่",
@@ -155,6 +200,7 @@ export const HALLWAY_ACTION_LABELS: Record<string, HallwayTagMeta> = {
 export const FILTERABLE_ANOMALY_TAGS = [
   "falling_collapsed",
   "fighting_or_vandalism",
+  "fire_or_explosion",
   "unattended_bag_drop",
   "peering_or_tampering",
   "object_drop_or_theft",
@@ -168,7 +214,16 @@ export const ORTHOGONAL_FLAG_KEYS = [
   "peering_or_tampering",
   "object_drop_or_theft",
   "evasive_behavior",
+  "physical_altercation",
+  "weapon_or_threatening",
+  "fire_smoke_or_explosion",
 ] as const;
+
+export const BASELINE_ORTHOGONAL_FLAGS = new Set<string>([
+  "peering_or_tampering",
+  "object_drop_or_theft",
+  "evasive_behavior",
+]);
 
 export function getHallwayTagMeta(tag: string): HallwayTagMeta {
   const key = (tag || "").trim();
@@ -191,6 +246,7 @@ export interface TriageSummaryCounts {
   totalTriaged: number;
   highRisk: number;
   confirmedVlm: number;
+  needsReviewVlm: number;
   refutedVlm: number;
   unverifiedVlm: number;
   byTag: Record<string, number>;
@@ -205,6 +261,7 @@ export function computeTriageSummary(
 ): TriageSummaryCounts {
   let highRisk = 0;
   let confirmedVlm = 0;
+  let needsReviewVlm = 0;
   let refutedVlm = 0;
   let unverifiedVlm = 0;
   const byTag: Record<string, number> = {};
@@ -212,6 +269,7 @@ export function computeTriageSummary(
   for (const a of alerts) {
     if ((a.fused_risk_score ?? a.d1_risk_score) >= riskThreshold) highRisk += 1;
     if (a.vlm_status === "confirmed" || a.vlm_confirmed) confirmedVlm += 1;
+    else if (a.vlm_status === "needs_review") needsReviewVlm += 1;
     else if (a.vlm_status === "refuted") refutedVlm += 1;
     else unverifiedVlm += 1;
 
@@ -228,6 +286,7 @@ export function computeTriageSummary(
     totalTriaged: alerts.length,
     highRisk,
     confirmedVlm,
+    needsReviewVlm,
     refutedVlm,
     unverifiedVlm,
     byTag,
@@ -257,18 +316,59 @@ export function buildRiskHeatmap(
     const baseRisk = Math.min(1, Math.max(0, Number(alert.fused_risk_score ?? alert.d1_risk_score ?? 0)));
     const startBin = Math.max(0, Math.floor(alert.t_start / binSize));
     const endBin = Math.min(binCount - 1, Math.floor(alert.t_end / binSize));
-    for (let i = startBin; i <= endBin; i++) {
-      if (baseRisk > heatmap[i]) heatmap[i] = Number(baseRisk.toFixed(4));
-    }
+    const isRefuted = alert.vlm_status === "refuted";
+    const pts = alert.timeline_points;
+    const kinEvents = alert.kinematics?.events || [];
+    const hasTightFocus =
+      !isRefuted &&
+      alert.focus_t_start !== undefined &&
+      alert.focus_t_end !== undefined &&
+      alert.focus_t_end >= alert.focus_t_start &&
+      alert.focus_t_end - alert.focus_t_start < alert.t_end - alert.t_start - 0.5;
 
-    if (alert.vlm_status !== "refuted" && alert.kinematics?.events?.length) {
-      for (const ev of alert.kinematics.events) {
-        const evBoost = Math.min(1, Math.max(baseRisk, Number(ev.confidence || 0)));
-        const evStart = Math.max(0, Math.floor(ev.t_start / binSize));
-        const evEnd = Math.min(binCount - 1, Math.floor(ev.t_end / binSize));
-        for (let i = evStart; i <= evEnd; i++) {
-          if (evBoost > heatmap[i]) heatmap[i] = Number(evBoost.toFixed(4));
+    if (!isRefuted && pts && pts.length >= 2) {
+      for (let i = startBin; i <= endBin; i++) {
+        const binCenter = (i + 0.5) * binSize;
+        let relScore = pts[0].score;
+        if (binCenter >= pts[pts.length - 1].t) {
+          relScore = pts[pts.length - 1].score;
+        } else {
+          for (let j = 0; j < pts.length - 1; j++) {
+            if (binCenter >= pts[j].t && binCenter <= pts[j + 1].t) {
+              const span = Math.max(1e-6, pts[j + 1].t - pts[j].t);
+              const alpha = (binCenter - pts[j].t) / span;
+              relScore = pts[j].score + alpha * (pts[j + 1].score - pts[j].score);
+              break;
+            }
+          }
         }
+        const shaped = Number((baseRisk * (0.14 + 0.86 * Math.min(1, Math.max(0, relScore)))).toFixed(4));
+        if (shaped > heatmap[i]) heatmap[i] = shaped;
+      }
+    } else if (!isRefuted && (kinEvents.length > 0 || hasTightFocus)) {
+      const floorRisk = Number((baseRisk * 0.16).toFixed(4));
+      for (let i = startBin; i <= endBin; i++) {
+        if (floorRisk > heatmap[i]) heatmap[i] = floorRisk;
+      }
+      if (kinEvents.length > 0) {
+        for (const ev of kinEvents) {
+          const evBoost = Math.min(1, Math.max(baseRisk, Number(ev.confidence || 0)));
+          const evStart = Math.max(0, Math.floor(ev.t_start / binSize));
+          const evEnd = Math.min(binCount - 1, Math.floor(ev.t_end / binSize));
+          for (let i = evStart; i <= evEnd; i++) {
+            if (evBoost > heatmap[i]) heatmap[i] = Number(evBoost.toFixed(4));
+          }
+        }
+      } else if (hasTightFocus && alert.focus_t_start !== undefined && alert.focus_t_end !== undefined) {
+        const fStart = Math.max(0, Math.floor(alert.focus_t_start / binSize));
+        const fEnd = Math.min(binCount - 1, Math.floor(alert.focus_t_end / binSize));
+        for (let i = fStart; i <= fEnd; i++) {
+          if (baseRisk > heatmap[i]) heatmap[i] = Number(baseRisk.toFixed(4));
+        }
+      }
+    } else {
+      for (let i = startBin; i <= endBin; i++) {
+        if (baseRisk > heatmap[i]) heatmap[i] = Number(baseRisk.toFixed(4));
       }
     }
   }
@@ -301,6 +401,15 @@ export function findNearestKeyframeUrl(
  * when present so operators jump directly to the action instead of a 30s scene start.
  */
 export function getAlertFocusInterval(alert: TriageAlertItem): [number, number] {
+  if (
+    alert.focus_t_start !== undefined &&
+    alert.focus_t_end !== undefined &&
+    Number.isFinite(alert.focus_t_start) &&
+    Number.isFinite(alert.focus_t_end) &&
+    alert.focus_t_end >= alert.focus_t_start
+  ) {
+    return [alert.focus_t_start, alert.focus_t_end];
+  }
   const events = alert.kinematics?.events;
   if (events && events.length > 0) {
     const primary = [...events].sort((a, b) => (b.confidence || 0) - (a.confidence || 0))[0];

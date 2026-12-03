@@ -7,11 +7,13 @@ import urllib.parse
 from pathlib import Path
 from typing import List, Optional
 from fastapi import APIRouter, Request, HTTPException, status, Query
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from app.core.config import settings
 from app.core.logger import logger
 from app.db.connection import db_manager
 from app.db.schemas import VideoMetadata
+from app.retrieval.anomaly_localizer import invalidate_video_localization, localize_scene_subwindow
 from app.utils.video_stream import range_requests_response
 
 router = APIRouter()
@@ -365,6 +367,7 @@ async def delete_video(video_id: str):
                 pass
 
     logger.info(f"Successfully deleted video {video_id} ('{filename}')")
+    invalidate_video_localization(video_id)
     return {
         "status": "success",
         "message": f"Video '{filename}' and all associated indexed data removed successfully.",
@@ -436,12 +439,24 @@ async def get_video_triage_alerts(
         fused_val = float(fused)
         return d1_val if (fused_val == 0.0 and d1_val > 0.0) else fused_val
 
+    def _format_caption_summary(raw_val: str) -> str:
+        if not raw_val:
+            return ""
+        try:
+            parsed = json.loads(raw_val)
+            if isinstance(parsed, dict) and parsed.get("summary"):
+                return str(parsed["summary"])
+        except Exception:
+            pass
+        return raw_val
+
     risk_threshold = float(settings.D1_RISK_THRESHOLD)
     min_risk_val = float(getattr(min_risk, "default", min_risk) or 0.0)
     only_high_val = bool(getattr(only_high_risk, "default", only_high_risk))
     effective_min = risk_threshold if only_high_val else min_risk_val
 
     enriched = []
+    needs_localization = False
     for r in triage_rows:
         fused_risk = _row_fused_risk(r)
         tags = _safe_json(r.get("action_tags_json"), [])
@@ -451,10 +466,13 @@ async def get_video_triage_alerts(
         vlm_confirmed = bool(r.get("vlm_confirmed", False))
         vlm_reason = str(r.get("vlm_reason") or "")
         behavior = str(r.get("behavior_label", "empty_corridor") or "empty_corridor")
-        enriched.append({
+        t_s = round(float(r.get("t_start", 0.0) or 0.0), 2)
+        t_e = round(float(r.get("t_end", 0.0) or 0.0), 2)
+        kin_events = kinematics.get("events") or []
+        item = {
             "scene_id": str(r.get("scene_id", "")),
-            "t_start": round(float(r.get("t_start", 0.0) or 0.0), 2),
-            "t_end": round(float(r.get("t_end", 0.0) or 0.0), 2),
+            "t_start": t_s,
+            "t_end": t_e,
             "d1_risk_score": round(float(r.get("d1_risk_score", 0.0) or 0.0), 4),
             "fused_risk_score": round(fused_risk, 4),
             "person_prob": round(float(r.get("person_prob", 0.0) or 0.0), 4),
@@ -468,8 +486,62 @@ async def get_video_triage_alerts(
             "vlm_status": vlm_status,
             "vlm_confirmed": vlm_confirmed,
             "vlm_reason": vlm_reason,
-            "caption_summary": cap_by_scene.get(str(r.get("scene_id", "")), ""),
-        })
+            "caption_summary": _format_caption_summary(cap_by_scene.get(str(r.get("scene_id", "")), "")),
+        }
+        if kin_events:
+            primary = max(kin_events, key=lambda ev: float(ev.get("confidence", 0.0) or 0.0))
+            item["focus_t_start"] = max(t_s, round(float(primary.get("t_start", t_s)) - 0.5, 2))
+            item["focus_t_end"] = min(t_e, round(float(primary.get("t_end", t_e)) + 0.5, 2))
+            if primary.get("peak_timestamp") is not None:
+                item["peak_t"] = round(float(primary["peak_timestamp"]), 2)
+        elif (
+            vlm_status != "refuted"
+            and (fused_risk >= risk_threshold or vlm_confirmed)
+            and (t_e - t_s) > 3.5
+            and (tags or vlm_reason)
+        ):
+            needs_localization = True
+        enriched.append(item)
+
+    if needs_localization:
+        def _localize_needed() -> None:
+            frames_by_scene: dict[str, list[dict]] = {}
+            try:
+                tbl_frames = db_manager.get_table("video_frames_v2")
+                try:
+                    q = tbl_frames.search().where(f"video_id = '{video_id}'")
+                    if hasattr(q, "select"):
+                        q = q.select(["scene_id", "timestamp", "siglip2_vector"])
+                    frame_rows = q.limit(200000).to_list()
+                except Exception:
+                    frame_rows = [
+                        fr for fr in tbl_frames.to_arrow().to_pylist()
+                        if str(fr.get("video_id")) == video_id
+                    ]
+                for fr in frame_rows:
+                    frames_by_scene.setdefault(str(fr.get("scene_id") or ""), []).append(fr)
+            except Exception as exc:
+                logger.debug(f"Frame load for anomaly localization failed: {exc}")
+                return
+
+            for item in enriched:
+                if "focus_t_start" in item or item["vlm_status"] == "refuted":
+                    continue
+                if not (item["fused_risk_score"] >= risk_threshold or item["vlm_confirmed"]):
+                    continue
+                loc = localize_scene_subwindow(
+                    video_id=video_id,
+                    scene_id=item["scene_id"],
+                    t_start=item["t_start"],
+                    t_end=item["t_end"],
+                    action_tags=item["action_tags"],
+                    vlm_reason=item["vlm_reason"],
+                    scene_frames=frames_by_scene.get(item["scene_id"], []),
+                )
+                if loc:
+                    item.update(loc)
+
+        await run_in_threadpool(_localize_needed)
 
     high_risk_count = sum(1 for item in enriched if item["fused_risk_score"] >= risk_threshold)
     filtered = [item for item in enriched if item["fused_risk_score"] >= effective_min]

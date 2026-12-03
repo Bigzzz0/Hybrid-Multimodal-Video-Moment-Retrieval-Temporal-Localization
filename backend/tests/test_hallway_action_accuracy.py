@@ -421,6 +421,7 @@ def test_post_vlm_refutation_downweights_fused_risk_in_d1_triage_v2(monkeypatch,
     monkeypatch.setattr(settings, "ENABLE_D1_TRIAGE", True)
     monkeypatch.setattr(settings, "D1_SELECTIVE_CAPTION_ONLY", True)
     monkeypatch.setattr(settings, "D1_RISK_THRESHOLD", 0.38)
+    monkeypatch.setattr(settings, "D1_NEEDS_REVIEW_THRESHOLD", 0.50)
     monkeypatch.setattr(client_mod.inference_client, "health", lambda: {"status": "healthy"})
     monkeypatch.setattr(client_mod.inference_client, "d1_unload", lambda: None)
     monkeypatch.setattr(client_mod.inference_client, "vlm_unload", lambda backend: None)
@@ -431,8 +432,8 @@ def test_post_vlm_refutation_downweights_fused_risk_in_d1_triage_v2(monkeypatch,
             results=[
                 D1SceneTriageResult(
                     scene_id="sc1",
-                    d1_risk_score=0.68,
-                    fused_risk_score=0.68,
+                    d1_risk_score=0.45,
+                    fused_risk_score=0.45,
                     person_prob=0.95,
                     behavior_label="loitering_pacing",
                     action_tags=["loitering_pacing"],
@@ -762,5 +763,729 @@ def test_reconcile_orphan_jobs_and_cross_chunk_kinematic_stitching(monkeypatch, 
     assert merged[0]["t_start"] == 50.0
     assert merged[0]["t_end"] == 66.0
     assert merged[0]["confidence"] == 0.88
+
+
+def test_anomaly_subwindow_localizer_pins_fall_timing(monkeypatch):
+    from app.retrieval import anomaly_localizer as al
+
+    al._TEXT_VEC_CACHE.clear()
+    al._SCENE_LOC_CACHE.clear()
+
+    def _fake_encode(text: str):
+        if "falling" in text or "collapsed" in text:
+            return np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        return np.asarray([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+
+    monkeypatch.setattr(al, "_encode_unit", _fake_encode)
+
+    frames = [
+        {"timestamp": 0.1, "siglip2_vector": [0.0, 1.0, 0.0, 0.0]},
+        {"timestamp": 2.0, "siglip2_vector": [0.05, 0.99, 0.0, 0.0]},
+        {"timestamp": 4.0, "siglip2_vector": [0.05, 0.99, 0.0, 0.0]},
+        {"timestamp": 6.2, "siglip2_vector": [0.75, 0.65, 0.0, 0.0]},
+        {"timestamp": 8.4, "siglip2_vector": [1.0, 0.0, 0.0, 0.0]},
+        {"timestamp": 9.2, "siglip2_vector": [0.95, 0.1, 0.0, 0.0]},
+    ]
+    res = al.localize_scene_subwindow(
+        video_id="v_sub",
+        scene_id="s_sub",
+        t_start=0.07,
+        t_end=9.2,
+        action_tags=["falling_collapsed"],
+        vlm_reason="Man falls at end of clip.",
+        scene_frames=frames,
+    )
+    assert res is not None
+    assert 5.0 <= res["focus_t_start"] <= 6.5
+    assert res["focus_t_end"] == 9.2
+    assert res["peak_t"] >= 8.0
+    assert len(res["timeline_points"]) >= 6
+    assert res["timeline_points"][0]["score"] < 0.25
+    assert res["timeline_points"][-1]["score"] > 0.80
+
+
+def test_kinematics_altercation_proximity_burst_and_bag_conf_028():
+    from inference_worker.kinematics import TrackObservation, analyze_chunk_kinematics
+
+    # 1. Scuffle with repeated back-and-forth relative reversals and box overlap -> detects burst
+    scuffle_obs = []
+    dx_pairs = [(100.0, 120.0), (125.0, 102.0), (96.0, 124.0), (128.0, 98.0), (95.0, 122.0), (130.0, 96.0)]
+    for i, (x1, x2) in enumerate(dx_pairs):
+        t = i * 0.35
+        scuffle_obs.append(TrackObservation(t_sec=t, cx=x1, cy=100.0, w=45.0, h=60.0, cls_id=0, conf=0.9, track_id=1))
+        scuffle_obs.append(TrackObservation(t_sec=t, cx=x2, cy=100.0, w=45.0, h=60.0, cls_id=0, conf=0.9, track_id=2))
+    events, _ = analyze_chunk_kinematics(scuffle_obs)
+    assert any(ev.tag == "altercation_proximity_burst" for ev in events)
+
+    # 2. Clean linear crossing without oscillatory violence -> NO false positive
+    walk_obs = []
+    for i in range(8):
+        t = i * 0.25
+        walk_obs.append(TrackObservation(t_sec=t, cx=60.0 + i * 25.0, cy=100.0, w=30.0, h=60.0, cls_id=0, conf=0.9, track_id=10))
+        walk_obs.append(TrackObservation(t_sec=t, cx=235.0 - i * 25.0, cy=102.0, w=30.0, h=60.0, cls_id=0, conf=0.9, track_id=11))
+    walk_events, _ = analyze_chunk_kinematics(walk_obs)
+    assert not any(ev.tag == "altercation_proximity_burst" for ev in walk_events)
+
+    # 3. Bag conf=0.31 (>=0.28) appearing at t>=3s (after chunk start) triggers unattended_bag_drop, conf=0.22 does not
+    bag_obs_ok = [
+        TrackObservation(t_sec=3.0 + i * 1.0, cx=200.0, cy=180.0, w=25.0, h=25.0, cls_id=24, conf=0.31, track_id=50)
+        for i in range(10)
+    ]
+    bag_ev_ok, _ = analyze_chunk_kinematics(bag_obs_ok)
+    assert any(ev.tag == "unattended_bag_drop" for ev in bag_ev_ok)
+
+    bag_obs_low = [
+        TrackObservation(t_sec=3.0 + i * 1.0, cx=200.0, cy=180.0, w=25.0, h=25.0, cls_id=24, conf=0.22, track_id=51)
+        for i in range(10)
+    ]
+    bag_ev_low, _ = analyze_chunk_kinematics(bag_obs_low)
+    assert not any(ev.tag == "unattended_bag_drop" for ev in bag_ev_low)
+
+
+def test_d1_triage_v2_five_flags_escalation_and_routine_guard():
+    from app.inference.contracts import D1SceneTriageItem
+    from inference_worker.d1_service import D1TriageService
+
+    svc = D1TriageService()
+
+    # CAVIAR_LeftBag style subtle drop: object_drop_or_theft=0.469, behavior=bending_picking_up
+    res_drop = svc._build_result(
+        D1SceneTriageItem(scene_id="s_drop", t_start=34.0, t_end=41.5),
+        {
+            "answers": {
+                "risk_score": {"score": 1.0},
+                "person_present": {"noul": 0.9},
+                "vehicle_present": {"noul": 0.05},
+                "behavior": {"choice": "bending_picking_up"},
+                "primary_color": {"choice": "dark"},
+                "peering_or_tampering": {"noul": 0.1},
+                "object_drop_or_theft": {"noul": 0.469},
+                "evasive_behavior": {"noul": 0.12},
+                "physical_altercation": {"noul": 0.05},
+                "weapon_or_threatening": {"noul": 0.04},
+            }
+        },
+        latency_ms=40.0,
+        threshold=0.38,
+    )
+    assert set(res_drop.flags.keys()) == {
+        "peering_or_tampering",
+        "object_drop_or_theft",
+        "evasive_behavior",
+        "physical_altercation",
+        "weapon_or_threatening",
+        "fire_smoke_or_explosion",
+    }
+    assert res_drop.fused_risk_score >= 0.398
+    assert res_drop.caption_priority == "high_risk"
+
+    # Routine control scene stays below 0.38 threshold
+    res_routine = svc._build_result(
+        D1SceneTriageItem(scene_id="s_norm", t_start=0.0, t_end=6.0),
+        {
+            "answers": {
+                "risk_score": {"score": 1.0},
+                "person_present": {"noul": 0.9},
+                "vehicle_present": {"noul": 0.05},
+                "behavior": {"choice": "routine_activity"},
+                "primary_color": {"choice": "blue"},
+                "peering_or_tampering": {"noul": 0.15},
+                "object_drop_or_theft": {"noul": 0.35},
+                "evasive_behavior": {"noul": 0.1},
+                "physical_altercation": {"noul": 0.05},
+                "weapon_or_threatening": {"noul": 0.02},
+            }
+        },
+        latency_ms=35.0,
+        threshold=0.38,
+    )
+    assert res_routine.fused_risk_score < 0.38
+    assert res_routine.caption_priority == "routine"
+
+    # Altercation burst + flag pushes floor >= 0.55 and canonical tag fighting_or_vandalism
+    res_fight = svc._build_result(
+        D1SceneTriageItem(
+            scene_id="s_fight",
+            t_start=5.0,
+            t_end=11.0,
+            kinematic_events=[{"tag": "altercation_proximity_burst", "confidence": 0.78}],
+        ),
+        {
+            "answers": {
+                "risk_score": {"score": 1.2},
+                "behavior": {"choice": "routine_activity"},
+                "physical_altercation": {"noul": 0.62},
+            }
+        },
+        latency_ms=38.0,
+        threshold=0.38,
+    )
+    assert res_fight.fused_risk_score >= 0.55
+    assert "fighting_or_vandalism" in res_fight.action_tags
+
+
+def test_subwindow_triage_and_chronological_precontext_capped_to_8(monkeypatch, tmp_path):
+    from app.inference import client as client_mod
+    from app.pipeline import ingestion_manager as im_mod
+    from app.retrieval import vlm_artifacts as va_mod
+
+    frame_rows = []
+    for idx in range(10):
+        fp = tmp_path / f"early_{idx}.jpg"
+        Image.new("RGB", (320, 240), color=(20, 20, 20)).save(fp)
+        frame_rows.append(
+            {
+                "id": f"f_e_{idx}",
+                "video_id": "v_ctx",
+                "scene_id": "sc_early",
+                "timestamp": idx * 1.8,
+                "frame_path": str(fp),
+                "transition_energy": 0.9 if idx in (6, 7) else 0.05,
+            }
+        )
+    for idx in range(6):
+        fp = tmp_path / f"late_{idx}.jpg"
+        Image.new("RGB", (320, 240), color=(40, 40, 40)).save(fp)
+        frame_rows.append(
+            {
+                "id": f"f_l_{idx}",
+                "video_id": "v_ctx",
+                "scene_id": "sc_late",
+                "timestamp": 18.5 + idx * 1.0,
+                "frame_path": str(fp),
+                "transition_energy": 0.4,
+            }
+        )
+
+    class FakeTable:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def search(self):
+            return self
+
+        def where(self, expr):
+            return self
+
+        def limit(self, n):
+            return self
+
+        def to_list(self):
+            return list(self.rows)
+
+        def delete(self, expr):
+            return None
+
+        def add(self, rows):
+            return None
+
+        def update(self, where=None, values=None):
+            return None
+
+    # Notice sc_late is listed AFTER sc_early in DB, and will be sorted FIRST by risk;
+    # chronological prev_scene_by_id must still map sc_late -> sc_early (not reversed!).
+    scenes = [
+        {"id": "sc_early", "video_id": "v_ctx", "t_start": 0.0, "t_end": 18.0, "kinematics_json": '{"summary": {"tracked_persons": 1.0}, "events": []}'},
+        {"id": "sc_late", "video_id": "v_ctx", "t_start": 18.5, "t_end": 23.5, "kinematics_json": '{"summary": {"tracked_persons": 1.0}, "events": []}'},
+    ]
+    tables = {
+        "scenes_v2": FakeTable(scenes),
+        "video_frames_v2": FakeTable(frame_rows),
+        "d1_triage_v2": FakeTable([]),
+        "d1_triage_v1": FakeTable([]),
+        "videos": FakeTable([{"id": "v_ctx"}]),
+    }
+    monkeypatch.setattr(im_mod.db_manager, "get_table", lambda name: tables[name])
+    monkeypatch.setattr(settings, "KEYFRAMES_DIR", tmp_path)
+    monkeypatch.setattr(settings, "INFERENCE_WORKER_ENABLED", True)
+    monkeypatch.setattr(settings, "ENABLE_D1_TRIAGE", True)
+    monkeypatch.setattr(settings, "D1_SELECTIVE_CAPTION_ONLY", True)
+    monkeypatch.setattr(settings, "D1_RISK_THRESHOLD", 0.38)
+    monkeypatch.setattr(client_mod.inference_client, "health", lambda: {"status": "healthy"})
+    monkeypatch.setattr(client_mod.inference_client, "d1_unload", lambda: None)
+    monkeypatch.setattr(client_mod.inference_client, "vlm_unload", lambda backend: None)
+
+    seen_triage_ids = []
+
+    def fake_triage(req):
+        out = []
+        for item in req.scenes:
+            seen_triage_ids.append(item.scene_id)
+            if item.scene_id == "sc_late":
+                risk = 0.85
+            elif item.scene_id.startswith("sc_early__win_"):
+                risk = 0.25
+            else:
+                risk = 0.18
+            out.append(
+                D1SceneTriageResult(
+                    scene_id=item.scene_id,
+                    d1_risk_score=risk,
+                    fused_risk_score=risk,
+                    behavior_label="object_drop_or_theft" if item.scene_id == "sc_late" else "routine_activity",
+                    action_tags=["object_drop_or_theft"] if item.scene_id == "sc_late" else [],
+                    caption_priority="high_risk" if risk >= 0.38 else "routine",
+                )
+            )
+        return D1TriageResponse(results=out)
+
+    monkeypatch.setattr(client_mod.inference_client, "d1_triage_scenes", fake_triage)
+
+    cap_reqs = []
+
+    def fake_vlm_caption(req, timeout_sec=240.0):
+        cap_reqs.append(req)
+        return CaptionResponse(
+            summary="Person walks away leaving unattended backpack.",
+            json_valid=True,
+            status="generated",
+            vlm_backend=req.vlm_backend,
+            confirmed_anomaly=True,
+            action_tags=["unattended_bag_drop"],
+            confirmation_reason="Backpack remains unattended after person exits.",
+        )
+
+    monkeypatch.setattr(client_mod.inference_client, "vlm_caption", fake_vlm_caption)
+    monkeypatch.setattr(va_mod.vlm_artifact_store, "metadata", lambda *a, **kw: None)
+    monkeypatch.setattr(va_mod.vlm_artifact_store, "caption_rows", lambda *a, **kw: [])
+    monkeypatch.setattr(va_mod.vlm_artifact_store, "set_metadata", lambda *a, **kw: None)
+    monkeypatch.setattr(va_mod.vlm_artifact_store, "save_caption", lambda *a, **kw: None)
+
+    mgr = ProgressiveIngestionManager()
+    mgr.process_video_primary_captions("v_ctx")
+
+    # Activity-gated sub-windows capped at <= 3 for sc_early
+    early_wins = [sid for sid in seen_triage_ids if sid.startswith("sc_early__win_")]
+    assert 1 <= len(early_wins) <= 3
+
+    # Qwen called only on high-risk sc_late, with <= 8 frames and chronological Before/Current labels
+    assert len(cap_reqs) == 1
+    req = cap_reqs[0]
+    assert req.expect_confirmation is True
+    assert len(req.frame_paths) <= 8
+    assert len(req.frame_labels) == len(req.frame_paths)
+    assert any(lbl.startswith("Before scene") for lbl in req.frame_labels[:2])
+    assert any(lbl.startswith("Current scene") for lbl in req.frame_labels[2:])
+
+
+def test_vlm_encode_frame_b64_downsizes_large_image(tmp_path):
+    import base64
+    import io
+    from inference_worker.vlm_service import VariantVLMService
+
+    p = tmp_path / "big.png"
+    Image.new("RGB", (1920, 1080), color=(90, 110, 130)).save(p)
+    mime, b64 = VariantVLMService._encode_frame_b64(str(p), max_side=672)
+    assert mime == "image/jpeg"
+    with Image.open(io.BytesIO(base64.b64decode(b64))) as out_img:
+        assert max(out_img.width, out_img.height) == 672
+        assert out_img.width == 672
+
+
+def test_d1_triage_v3_sixth_flag_fire_smoke_or_explosion():
+    from app.inference.contracts import D1SceneTriageItem
+    from inference_worker.d1_service import D1TriageService
+
+    svc = D1TriageService()
+    res = svc._build_result(
+        D1SceneTriageItem(scene_id="s_fire", t_start=0.0, t_end=10.0),
+        {
+            "answers": {
+                "risk_score": {"score": 2.4},
+                "person_present": {"noul": 0.2},
+                "vehicle_present": {"noul": 0.4},
+                "behavior": {"choice": "vehicle_driving"},
+                "primary_color": {"choice": "red_orange"},
+                "fire_smoke_or_explosion": {"noul": 0.72},
+            }
+        },
+        latency_ms=30.0,
+        threshold=0.38,
+    )
+    assert "fire_smoke_or_explosion" in res.flags
+    assert res.flags["fire_smoke_or_explosion"] == 0.72
+    assert "fire_or_explosion" in res.action_tags
+    assert res.fused_risk_score >= 0.60
+
+
+def test_v3_pass2_raw_dense_confirmation_and_needs_review_and_resume(monkeypatch, tmp_path):
+    import cv2
+    import numpy as np
+    from app.inference import client as client_mod
+    from app.pipeline import ingestion_manager as im_mod
+    from app.retrieval import vlm_artifacts as va_mod
+
+    vid_path = tmp_path / "sample.mp4"
+    writer = cv2.VideoWriter(str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), 4.0, (160, 120))
+    for i in range(24):
+        frame = np.full((120, 160, 3), i * 8, dtype=np.uint8)
+        writer.write(frame)
+    writer.release()
+
+    kf = tmp_path / "kf0.jpg"
+    Image.new("RGB", (160, 120), color=(30, 30, 30)).save(kf)
+
+    persisted_triage = []
+    saved_captions = []
+
+    class FakeTable:
+        def __init__(self, rows):
+            self.rows = list(rows)
+
+        def search(self):
+            return self
+
+        def where(self, expr):
+            return self
+
+        def limit(self, n):
+            return self
+
+        def to_list(self):
+            return list(self.rows)
+
+        def delete(self, expr):
+            self.rows = []
+
+        def add(self, rows):
+            self.rows.extend(list(rows))
+            persisted_triage.append(list(rows))
+
+        def update(self, where=None, values=None):
+            return None
+
+    # --- Case A: Pass-1 refutes (d1=0.62), Pass-2 raw dense frames confirm ---
+    scenes_a = [{"id": "sc_a", "video_id": "va", "t_start": 0.0, "t_end": 5.5, "kinematics_json": '{"summary": {"tracked_actors": 2.0}, "events": []}'}]
+    frames_a = [{"id": "fa0", "video_id": "va", "scene_id": "sc_a", "timestamp": 1.0, "frame_path": str(kf), "transition_energy": 0.6}]
+    tables = {
+        "scenes_v2": FakeTable(scenes_a),
+        "video_frames_v2": FakeTable(frames_a),
+        "d1_triage_v2": FakeTable([]),
+        "d1_triage_v1": FakeTable([]),
+        "videos": FakeTable([{"id": "va", "filepath": str(vid_path)}]),
+    }
+    monkeypatch.setattr(im_mod.db_manager, "get_table", lambda name: tables[name])
+    monkeypatch.setattr(settings, "KEYFRAMES_DIR", tmp_path)
+    monkeypatch.setattr(settings, "INFERENCE_WORKER_ENABLED", True)
+    monkeypatch.setattr(settings, "ENABLE_D1_TRIAGE", True)
+    monkeypatch.setattr(settings, "D1_SELECTIVE_CAPTION_ONLY", True)
+    monkeypatch.setattr(settings, "D1_RISK_THRESHOLD", 0.38)
+    monkeypatch.setattr(settings, "D1_NEEDS_REVIEW_THRESHOLD", 0.50)
+    monkeypatch.setattr(client_mod.inference_client, "health", lambda: {"status": "healthy"})
+    monkeypatch.setattr(client_mod.inference_client, "d1_unload", lambda: None)
+    monkeypatch.setattr(client_mod.inference_client, "vlm_unload", lambda backend: None)
+    monkeypatch.setattr(
+        client_mod.inference_client,
+        "d1_triage_scenes",
+        lambda req: D1TriageResponse(
+            results=[
+                D1SceneTriageResult(
+                    scene_id=req.scenes[0].scene_id,
+                    d1_risk_score=0.62,
+                    fused_risk_score=0.62,
+                    behavior_label="falling_or_fighting",
+                    action_tags=["fighting_or_vandalism"],
+                    flags={"physical_altercation": 0.58},
+                    caption_priority="high_risk",
+                )
+            ]
+        ),
+    )
+
+    cap_calls = []
+
+    def fake_cap_a(req, timeout_sec=240.0):
+        cap_calls.append(req)
+        if len(cap_calls) == 1:
+            return CaptionResponse(
+                summary="People near wall.",
+                json_valid=True,
+                status="generated",
+                vlm_backend=req.vlm_backend,
+                confirmed_anomaly=False,
+                confirmation_reason="Initial sparse view routine.",
+            )
+        return CaptionResponse(
+            summary="Person strikes another person forcefully.",
+            json_valid=True,
+            status="generated",
+            vlm_backend=req.vlm_backend,
+            confirmed_anomaly=True,
+            action_tags=["physical_altercation"],
+            confirmation_reason="Clear physical assault seen across dense frames.",
+        )
+
+    monkeypatch.setattr(client_mod.inference_client, "vlm_caption", fake_cap_a)
+    monkeypatch.setattr(va_mod.vlm_artifact_store, "metadata", lambda *a, **kw: None)
+    monkeypatch.setattr(va_mod.vlm_artifact_store, "caption_rows", lambda *a, **kw: [])
+    monkeypatch.setattr(va_mod.vlm_artifact_store, "set_metadata", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        va_mod.vlm_artifact_store,
+        "save_caption",
+        lambda vid, var, sk, sid, ts, te, tss, resp, pv, artifact_version=None: saved_captions.append((sid, resp)),
+    )
+
+    mgr = ProgressiveIngestionManager()
+    mgr.process_video_primary_captions("va")
+    assert len(cap_calls) == 2
+    assert any(lbl.startswith("Dense frame") for lbl in cap_calls[1].frame_labels)
+    assert persisted_triage[-1][0]["vlm_status"] == "confirmed"
+    assert persisted_triage[-1][0]["fused_risk_score"] >= 0.75
+
+    # --- Case B: Both Pass-1 & Pass-2 refute, but high d1=0.84 -> needs_review [0.45, 0.68] & clean save_caption tags ---
+    persisted_triage.clear()
+    saved_captions.clear()
+    cap_calls.clear()
+    monkeypatch.setattr(
+        client_mod.inference_client,
+        "d1_triage_scenes",
+        lambda req: D1TriageResponse(
+            results=[
+                D1SceneTriageResult(
+                    scene_id=req.scenes[0].scene_id,
+                    d1_risk_score=0.84,
+                    fused_risk_score=0.84,
+                    behavior_label="falling_or_fighting",
+                    action_tags=["fighting_or_vandalism"],
+                    flags={"physical_altercation": 0.78, "weapon_or_threatening": 0.75},
+                    caption_priority="high_risk",
+                )
+            ]
+        ),
+    )
+    def fake_cap_refute(req, timeout_sec=240.0):
+        cap_calls.append(req)
+        return CaptionResponse(
+            summary="Man holds yellow pole near beds.",
+            json_valid=True,
+            status="generated",
+            vlm_backend=req.vlm_backend,
+            confirmed_anomaly=False,
+            action_tags=["fighting_or_vandalism"],
+            confirmation_reason="No physical blow seen clearly.",
+        )
+
+    monkeypatch.setattr(client_mod.inference_client, "vlm_caption", fake_cap_refute)
+    mgr.process_video_primary_captions("va")
+    row_b = persisted_triage[-1][0]
+    assert row_b["vlm_status"] == "needs_review"
+    assert row_b["vlm_confirmed"] is False
+    assert 0.45 <= row_b["fused_risk_score"] <= 0.68
+    assert saved_captions[-1][1].action_tags == []
+
+    # --- Case B2: [0.50, 0.70) calibration (d1=0.55 / fire_smoke=0.53) keeps needs_review & strips rejected VLM tags ---
+    persisted_triage.clear()
+    saved_captions.clear()
+    cap_calls.clear()
+    monkeypatch.setattr(
+        client_mod.inference_client,
+        "d1_triage_scenes",
+        lambda req: D1TriageResponse(
+            results=[
+                D1SceneTriageResult(
+                    scene_id=req.scenes[0].scene_id,
+                    d1_risk_score=0.55,
+                    fused_risk_score=0.55,
+                    behavior_label="routine_activity",
+                    action_tags=[],
+                    flags={"fire_smoke_or_explosion": 0.53},
+                    caption_priority="high_risk",
+                )
+            ]
+        ),
+    )
+    mgr.process_video_primary_captions("va")
+    assert len(cap_calls) == 2
+    row_b2 = persisted_triage[-1][0]
+    assert row_b2["vlm_status"] == "needs_review"
+    assert row_b2["vlm_confirmed"] is False
+    assert 0.45 <= row_b2["fused_risk_score"] <= 0.68
+    assert json.loads(row_b2["action_tags_json"]) == []
+    assert saved_captions[-1][1].action_tags == []
+
+    # --- Case B3: Flag-only threshold trigger (d1=0.44, max_flag=0.52 >= 0.50) -> needs_review ---
+    persisted_triage.clear()
+    saved_captions.clear()
+    cap_calls.clear()
+    monkeypatch.setattr(
+        client_mod.inference_client,
+        "d1_triage_scenes",
+        lambda req: D1TriageResponse(
+            results=[
+                D1SceneTriageResult(
+                    scene_id=req.scenes[0].scene_id,
+                    d1_risk_score=0.44,
+                    fused_risk_score=0.442,
+                    behavior_label="routine_activity",
+                    action_tags=[],
+                    flags={"fire_smoke_or_explosion": 0.52},
+                    caption_priority="high_risk",
+                )
+            ]
+        ),
+    )
+    mgr.process_video_primary_captions("va")
+    assert len(cap_calls) == 2
+    row_b3 = persisted_triage[-1][0]
+    assert row_b3["vlm_status"] == "needs_review"
+    assert 0.45 <= row_b3["fused_risk_score"] <= 0.68
+
+    # --- Case C: Resume preserves prior confirmed status on skipped existing_ids ---
+    persisted_triage.clear()
+    tables["scenes_v2"] = FakeTable([
+        {"id": "sc_done", "video_id": "va", "t_start": 0.0, "t_end": 4.0},
+        {"id": "sc_new", "video_id": "va", "t_start": 4.0, "t_end": 8.0},
+    ])
+    tables["video_frames_v2"] = FakeTable([
+        {"id": "fd", "video_id": "va", "scene_id": "sc_done", "timestamp": 1.0, "frame_path": str(kf)},
+        {"id": "fn", "video_id": "va", "scene_id": "sc_new", "timestamp": 5.0, "frame_path": str(kf)},
+    ])
+    tables["d1_triage_v2"] = FakeTable([
+        {
+            "id": "va:sc_done",
+            "video_id": "va",
+            "scene_id": "sc_done",
+            "vlm_status": "confirmed",
+            "vlm_confirmed": True,
+            "vlm_reason": "Prior confirmed event.",
+            "fused_risk_score": 0.88,
+            "action_tags_json": '["falling_collapsed"]',
+        }
+    ])
+    monkeypatch.setattr(
+        va_mod.vlm_artifact_store,
+        "metadata",
+        lambda *a, **kw: {"status": "running", "build_status": "running", "pending_artifact_version": "v_res"},
+    )
+    monkeypatch.setattr(
+        va_mod.vlm_artifact_store,
+        "caption_rows",
+        lambda *a, **kw: [{"id": "sc_done"}],
+    )
+    monkeypatch.setattr(
+        client_mod.inference_client,
+        "vlm_caption",
+        lambda req, timeout_sec=240.0: CaptionResponse(
+            summary="Assailant strike confirmed.",
+            json_valid=True,
+            status="generated",
+            vlm_backend=req.vlm_backend,
+            confirmed_anomaly=True,
+            action_tags=["fighting_or_vandalism"],
+            confirmation_reason="Confirmed.",
+        ),
+    )
+    mgr.process_video_primary_captions("va", force=False)
+    by_sid = {r["scene_id"]: r for r in persisted_triage[-1]}
+    assert by_sid["sc_done"]["vlm_status"] == "confirmed"
+    assert by_sid["sc_done"]["fused_risk_score"] == 0.88
+
+
+def test_v3_fire_search_intent_and_localizer():
+    from app.retrieval import anomaly_localizer as al
+    from app.retrieval.search_engine import HybridMomentSearchEngine
+
+    assert "fire_or_explosion" in al._ACTION_POSITIVE_PROMPTS
+    assert "fire_smoke_or_explosion" in al._ACTION_POSITIVE_PROMPTS
+    intents_th = HybridMomentSearchEngine._extract_triage_intents("ไฟไหม้หรือระเบิดในโกดัง")
+    assert "fire_or_explosion" in intents_th["wanted_tags"]
+    intents_en = HybridMomentSearchEngine._extract_triage_intents("arson smoke explosion")
+    assert "fire_or_explosion" in intents_en["wanted_tags"]
+
+
+def test_recalibrate_triage_verdicts_script(tmp_path, monkeypatch):
+    from scripts.recalibrate_triage_verdicts import recalibrate_d1_triage_table
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "D1_RISK_THRESHOLD", 0.38)
+    monkeypatch.setattr(settings, "D1_NEEDS_REVIEW_THRESHOLD", 0.50)
+
+    class _MockArrow:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def to_pylist(self):
+            return [dict(r) for r in self._rows]
+
+    class _MockTable:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def to_arrow(self):
+            return _MockArrow(self.rows)
+
+        def update(self, where=None, values=None):
+            row_id = str(where).split("id = '", 1)[1].rsplit("'", 1)[0]
+            for r in self.rows:
+                if r["id"] == row_id:
+                    r.update(values or {})
+
+    triage_tbl = _MockTable([
+        {
+            "id": "v_exp:s1",
+            "video_id": "v_exp",
+            "scene_id": "s1",
+            "d1_risk_score": 0.5482,
+            "fused_risk_score": 0.2,
+            "behavior_label": "routine_activity",
+            "flags_json": json.dumps({"fire_smoke_or_explosion": 0.5312}),
+            "kinematics_json": "{}",
+            "vlm_status": "refuted",
+            "vlm_confirmed": False,
+            "caption_priority": "routine",
+        },
+        {
+            "id": "v_norm:s1",
+            "video_id": "v_norm",
+            "scene_id": "s1",
+            "d1_risk_score": 0.41,
+            "fused_risk_score": 0.2,
+            "behavior_label": "routine_activity",
+            "flags_json": json.dumps({"object_drop_or_theft": 0.35}),
+            "kinematics_json": "{}",
+            "vlm_status": "refuted",
+            "vlm_confirmed": False,
+            "caption_priority": "routine",
+        },
+        {
+            "id": "v_conf:s1",
+            "video_id": "v_conf",
+            "scene_id": "s1",
+            "d1_risk_score": 0.85,
+            "fused_risk_score": 0.85,
+            "behavior_label": "falling_or_fighting",
+            "flags_json": "{}",
+            "kinematics_json": "{}",
+            "vlm_status": "confirmed",
+            "vlm_confirmed": True,
+            "caption_priority": "high_risk",
+        },
+    ])
+    videos_tbl = _MockTable([
+        {"id": "v_exp", "filename": "UCF_Explosion_Explosion028.mp4"},
+        {"id": "v_norm", "filename": "Normal_345.mp4"},
+        {"id": "v_conf", "filename": "UCF_Assault.mp4"},
+    ])
+
+    dry = recalibrate_d1_triage_table(triage_tbl, videos_tbl, apply=False)
+    assert dry["upgradable_count"] == 1
+    assert dry["updated_count"] == 0
+    assert triage_tbl.rows[0]["vlm_status"] == "refuted"
+
+    backup_file = tmp_path / "backup.json"
+    applied = recalibrate_d1_triage_table(triage_tbl, videos_tbl, apply=True, backup_path=backup_file)
+    assert applied["updated_count"] == 1
+    assert backup_file.exists()
+    assert triage_tbl.rows[0]["vlm_status"] == "needs_review"
+    assert 0.45 <= triage_tbl.rows[0]["fused_risk_score"] <= 0.68
+    assert triage_tbl.rows[0]["caption_priority"] == "high_risk"
+    assert triage_tbl.rows[1]["vlm_status"] == "refuted"
+    assert triage_tbl.rows[2]["vlm_status"] == "confirmed"
+
+    rerun = recalibrate_d1_triage_table(triage_tbl, videos_tbl, apply=False)
+    assert rerun["upgradable_count"] == 0
+
+
+
 
 

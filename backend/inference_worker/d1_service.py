@@ -30,13 +30,13 @@ TRIAGE_QUESTIONS: Dict[str, Dict[str, Any]] = {
     },
     "risk_score": {
         "type": "score",
-        "instructions": "Rate the security risk or anomaly level of this university hallway or surveillance sequence.",
+        "instructions": "Rate the security risk or anomaly level of this surveillance camera sequence (hallway, lobby, shop, street, or entrance).",
         "criteria": [
-            "0: Normal empty or quiet corridor scene",
-            "1: Routine walking, standing, chatting, or normal vehicle transit",
-            "2: Unusual loitering/pacing, running inside corridor, or peering into rooms",
-            "3: Suspicious door/locker tampering, unattended bag drop, rummaging, or evasive hiding",
-            "4: Clear emergency: person falling/collapsed, fighting, vandalism, or crime",
+            "0: Normal empty or quiet surveillance scene",
+            "1: Routine walking, shopping, standing, chatting, or normal vehicle transit",
+            "2: Unusual loitering/pacing, running indoors, peering into rooms/counters, or sudden crowding",
+            "3: Suspicious door/locker/shelf tampering, unattended bag drop, shoplifting/rummaging, or evasive hiding",
+            "4: Clear emergency: person falling/collapsed, physical fighting/assault, robbery, weapon threat, fire, smoke, explosion, arson, or vandalism",
         ],
     },
     "behavior": {
@@ -44,25 +44,37 @@ TRIAGE_QUESTIONS: Dict[str, Dict[str, Any]] = {
         "instructions": "What is the single primary observable activity in this clip?",
         "criteria": {
             "empty_corridor": "No active person or moving vehicle",
-            "routine_activity": "Person walking, standing, or chatting normally",
+            "routine_activity": "Person walking, browsing, standing, or chatting normally",
             "vehicle_driving": "Car, truck, motorcycle, or bicycle moving along roadway",
             "loitering_pacing": "Person pacing back and forth or lingering aimlessly in one spot",
-            "running_rushing": "Person running or rushing rapidly through the corridor",
-            "bending_picking_up": "Person bending down, crouching, picking up items, or rummaging near the floor/bags",
-            "falling_or_fighting": "Person falling/collapsed on the floor, fighting, pushing, or vandalizing property",
+            "running_rushing": "Person running or rushing rapidly",
+            "bending_picking_up": "Person bending down, crouching, placing/picking up items, or rummaging near the floor/bags/shelves",
+            "falling_or_fighting": "Person falling/collapsed on the floor, hitting/kicking/fighting, pushing, or vandalizing property",
         },
     },
     "peering_or_tampering": {
         "type": "noul",
-        "instructions": "Is anyone peering through classroom or office door windows, testing door handles, or tampering with lockers or wall equipment?",
+        "instructions": "Is anyone peering through doors or windows, testing door handles, prying locks, or tampering with lockers, shelves, or wall equipment?",
     },
     "object_drop_or_theft": {
         "type": "noul",
-        "instructions": "Is anyone leaving an unattended bag or box behind, rummaging through bags, or carrying away large lab or classroom equipment?",
+        "instructions": "Is anyone leaving an unattended bag or box behind, pocketing or concealing merchandise, rummaging through bags/counters, or carrying away equipment?",
     },
     "evasive_behavior": {
         "type": "noul",
-        "instructions": "Is anyone ducking, hiding behind pillars or corners, or glancing around nervously to avoid being seen?",
+        "instructions": "Is anyone ducking, hiding behind pillars or corners, fleeing rapidly, or glancing around nervously to avoid being seen?",
+    },
+    "physical_altercation": {
+        "type": "noul",
+        "instructions": "Is anyone hitting, kicking, pushing, wrestling, grabbing, or physically assaulting another person or vandalizing property?",
+    },
+    "weapon_or_threatening": {
+        "type": "noul",
+        "instructions": "Is anyone holding a weapon, pointing a dangerous object, cornering/intimidating someone, or raising hands in robbery/threat?",
+    },
+    "fire_smoke_or_explosion": {
+        "type": "noul",
+        "instructions": "Is there visible fire, flames, dense smoke, an explosion blast flash, sparks, or burning property or vehicles?",
     },
     "primary_color": {
         "type": "choice",
@@ -79,7 +91,14 @@ TRIAGE_QUESTIONS: Dict[str, Dict[str, Any]] = {
 }
 
 ROUTINE_BEHAVIORS = frozenset({"empty", "empty_corridor", "walking_transit", "routine_activity", "standing_chatting", "vehicle_driving"})
-ORTHOGONAL_FLAG_KEYS = ("peering_or_tampering", "object_drop_or_theft", "evasive_behavior")
+ORTHOGONAL_FLAG_KEYS = (
+    "peering_or_tampering",
+    "object_drop_or_theft",
+    "evasive_behavior",
+    "physical_altercation",
+    "weapon_or_threatening",
+    "fire_smoke_or_explosion",
+)
 FLAG_HIGH_RISK_THRESHOLD = 0.55
 
 
@@ -193,6 +212,9 @@ class D1TriageService:
                 floor = max(floor, 0.75)
             elif tag == "unattended_bag_drop" and conf >= 0.75:
                 floor = max(floor, 0.55)
+            elif tag == "altercation_proximity_burst":
+                if conf >= 0.72 or corroborated:
+                    floor = max(floor, 0.55)
             elif tag in {"loitering_pacing", "running_rushing", "bending_picking_up"}:
                 if conf >= 0.80 or corroborated:
                     floor = max(floor, 0.42)
@@ -220,19 +242,41 @@ class D1TriageService:
         max_flag = max(flags.values(), default=0.0)
         kin_events = list(getattr(scene, "kinematic_events", None) or [])
         kin_floor = self._compute_gated_kinematic_floor(kin_events, norm_risk, max_flag)
+        non_routine_floor = (
+            0.40
+            if (behavior and behavior not in ROUTINE_BEHAVIORS and (norm_risk >= 0.28 or max_flag >= 0.42))
+            else 0.0
+        )
 
-        fused_risk = round(float(min(1.0, max(norm_risk, 0.75 * max_flag, kin_floor))), 4)
+        fused_risk = round(
+            float(min(1.0, max(norm_risk, 0.85 * max_flag, kin_floor, non_routine_floor))),
+            4,
+        )
 
         action_tags: List[str] = []
+        canonical_map = {
+            "physical_altercation": "fighting_or_vandalism",
+            "weapon_or_threatening": "fighting_or_vandalism",
+            "altercation_proximity_burst": "fighting_or_vandalism",
+            "fire_smoke_or_explosion": "fire_or_explosion",
+        }
         if behavior and behavior not in ROUTINE_BEHAVIORS:
             action_tags.append(behavior)
         for key, prob in flags.items():
-            if prob >= FLAG_HIGH_RISK_THRESHOLD and key not in action_tags:
-                action_tags.append(key)
+            if prob >= FLAG_HIGH_RISK_THRESHOLD:
+                if key not in action_tags:
+                    action_tags.append(key)
+                mapped = canonical_map.get(key)
+                if mapped and mapped not in action_tags:
+                    action_tags.append(mapped)
         for ev in kin_events:
             tag = str(ev.get("tag") or "")
-            if tag and tag not in action_tags:
-                action_tags.append(tag)
+            if tag:
+                if tag not in action_tags:
+                    action_tags.append(tag)
+                mapped = canonical_map.get(tag)
+                if mapped and mapped not in action_tags:
+                    action_tags.append(mapped)
 
         priority = "high_risk" if fused_risk >= threshold else "routine"
         return D1SceneTriageResult(
@@ -280,7 +324,7 @@ class D1TriageService:
                         "scene_id": sc.scene_id,
                         "t_start": round(float(sc.t_start), 2),
                         "t_end": round(float(sc.t_end), 2),
-                        "camera": "university_hallway_cctv",
+                        "camera": "surveillance_cctv",
                     }
                     # Pass neutral numeric telemetry only (never pre-judged anomaly labels).
                     telemetry = getattr(sc, "kinematic_telemetry", None) or {}

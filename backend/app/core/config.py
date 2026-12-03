@@ -101,6 +101,7 @@ class Settings(BaseSettings):
     ENABLE_D1_TRIAGE: bool = os.environ.get("ENABLE_D1_TRIAGE", "true").lower() in {"1", "true", "yes"}
     D1_MODEL_ID: str = os.environ.get("D1_MODEL_ID", "LiquidAI/d1-3B")
     D1_RISK_THRESHOLD: float = float(os.environ.get("D1_RISK_THRESHOLD", "0.38"))
+    D1_NEEDS_REVIEW_THRESHOLD: float = float(os.environ.get("D1_NEEDS_REVIEW_THRESHOLD", "0.50"))
     D1_SELECTIVE_CAPTION_ONLY: bool = os.environ.get("D1_SELECTIVE_CAPTION_ONLY", "true").lower() in {"1", "true", "yes"}
     D1_TRIAGE_BATCH_SIZE: int = int(os.environ.get("D1_TRIAGE_BATCH_SIZE", "2"))
 

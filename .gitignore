@@ -14,8 +14,7 @@ ENV/
 env.bak/
 venv.bak/
 .venv/
-.venv-inference/
-.venv-pe-core/
+.venv-*
 models/
 backend/models/
 backend/bin/
@@ -42,6 +41,7 @@ backend/data/clips/*
 !backend/data/clips/.gitkeep
 backend/data/grounding/*
 !backend/data/grounding/.gitkeep
+backend/data/backups/
 backend/data/*.log
 *.log
 
@@ -75,17 +75,20 @@ Desktop.ini
 ~$*
 *.tmp
 
-# graft's local graph cache
-graft/
-
 # graft's local graph cache — regenerable, not committed (run `graft build`).
 graft/
 
-# Scratch directory
+# Scratch & local automation artifacts
 scratch/
+.playwright-mcp/
+.docx-review/
+data/
+output/
+tmp/
 
 # Local pytest temporary base directory
 backend/.pytest-basetemp/
+.pytest_cache/
 
 # Local pytest artifacts
 .pytest-temp*/

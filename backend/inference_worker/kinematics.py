@@ -32,7 +32,15 @@ class KinematicsConfig:
     fall_aspect_max: float = 0.95
     fall_hold_sec: float = 2.5
     fall_max_speed_bh_sec: float = 0.35
-    bag_min_conf: float = 0.40
+    bag_min_conf: float = 0.28
+    # Altercation / scuffle proximity burst thresholds
+    altercation_min_iou: float = 0.08
+    altercation_min_steps: int = 5
+    altercation_min_duration_sec: float = 1.25
+    altercation_min_reversals: int = 2
+    altercation_min_peak_rel_speed: float = 1.0
+    altercation_time_tol_sec: float = 0.30
+    altercation_max_gap_sec: float = 0.75
     bag_unattended_sec: float = 5.0
     bag_stationary_disp_ratio: float = 0.35
     bag_accompanied_dist_bh: float = 1.5
@@ -126,6 +134,121 @@ def _nearest_person_dist_bh(
                 if d < best:
                     best = d
     return best
+
+
+def _box_iou(a: TrackObservation, b: TrackObservation) -> float:
+    """Intersection-over-Union between two center-based bounding boxes."""
+    ax1, ay1 = a.cx - 0.5 * a.w, a.cy - 0.5 * a.h
+    ax2, ay2 = a.cx + 0.5 * a.w, a.cy + 0.5 * a.h
+    bx1, by1 = b.cx - 0.5 * b.w, b.cy - 0.5 * b.h
+    bx2, by2 = b.cx + 0.5 * b.w, b.cy + 0.5 * b.h
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    union = max(1e-6, (a.w * a.h) + (b.w * b.h) - inter)
+    return inter / union
+
+
+def _detect_altercation_bursts(
+    person_tracks: Dict[int, List[TrackObservation]],
+    cfg: KinematicsConfig,
+) -> List[YoloKinematicEvent]:
+    """Detect close-overlap multi-person scuffles with repeated motion reversals."""
+    tids = sorted(tid for tid, seq in person_tracks.items() if len(seq) >= cfg.altercation_min_steps)
+    events: List[YoloKinematicEvent] = []
+    for idx_a in range(len(tids)):
+        tid_a = tids[idx_a]
+        seq_a = person_tracks[tid_a]
+        for idx_b in range(idx_a + 1, len(tids)):
+            tid_b = tids[idx_b]
+            seq_b = person_tracks[tid_b]
+            # Pair time-aligned observations where boxes overlap meaningfully.
+            aligned: List[Tuple[float, TrackObservation, TrackObservation, float]] = []
+            j = 0
+            for oa in seq_a:
+                while j + 1 < len(seq_b) and abs(seq_b[j + 1].t_sec - oa.t_sec) <= abs(seq_b[j].t_sec - oa.t_sec):
+                    j += 1
+                ob = seq_b[j]
+                if abs(ob.t_sec - oa.t_sec) > cfg.altercation_time_tol_sec:
+                    continue
+                iou = _box_iou(oa, ob)
+                if iou >= cfg.altercation_min_iou:
+                    aligned.append((0.5 * (oa.t_sec + ob.t_sec), oa, ob, iou))
+
+            if len(aligned) < cfg.altercation_min_steps:
+                continue
+
+            segments: List[List[Tuple[float, TrackObservation, TrackObservation, float]]] = []
+            cur_seg: List[Tuple[float, TrackObservation, TrackObservation, float]] = [aligned[0]]
+            for item in aligned[1:]:
+                if (item[0] - cur_seg[-1][0]) <= cfg.altercation_max_gap_sec:
+                    cur_seg.append(item)
+                else:
+                    segments.append(cur_seg)
+                    cur_seg = [item]
+            segments.append(cur_seg)
+
+            for seg in segments:
+                if len(seg) < cfg.altercation_min_steps:
+                    continue
+                duration = seg[-1][0] - seg[0][0]
+                if duration < cfg.altercation_min_duration_sec:
+                    continue
+                peak_rel_speed = 0.0
+                peak_t = seg[0][0]
+                reversals = 0
+                prev_vx: float | None = None
+                prev_vy: float | None = None
+                for k in range(1, len(seg)):
+                    t0, oa0, ob0, _ = seg[k - 1]
+                    t1, oa1, ob1, _ = seg[k]
+                    dt = t1 - t0
+                    if dt <= 0.05:
+                        continue
+                    h_scale = max(16.0, 0.25 * (oa0.h + ob0.h + oa1.h + ob1.h))
+                    vx = ((oa1.cx - ob1.cx) - (oa0.cx - ob0.cx)) / dt / h_scale
+                    vy = ((oa1.cy - ob1.cy) - (oa0.cy - ob0.cy)) / dt / h_scale
+                    rel_speed = math.hypot(vx, vy)
+                    if rel_speed > peak_rel_speed:
+                        peak_rel_speed = rel_speed
+                        peak_t = t1
+                    if rel_speed >= 0.20:
+                        if prev_vx is not None and prev_vy is not None and (prev_vx * vx + prev_vy * vy) < 0.0:
+                            reversals += 1
+                        prev_vx, prev_vy = vx, vy
+
+                if reversals < cfg.altercation_min_reversals or peak_rel_speed < cfg.altercation_min_peak_rel_speed:
+                    continue
+                max_iou = max(item[3] for item in seg)
+                conf = round(
+                    min(
+                        0.95,
+                        0.58
+                        + 0.14 * min(1.5, max_iou * 4.0)
+                        + 0.10 * min(1.5, peak_rel_speed - cfg.altercation_min_peak_rel_speed),
+                    ),
+                    3,
+                )
+                events.append(
+                    YoloKinematicEvent(
+                        tag="altercation_proximity_burst",
+                        t_start=round(seg[0][0], 2),
+                        t_end=round(seg[-1][0], 2),
+                        peak_timestamp=round(peak_t, 2),
+                        confidence=conf,
+                        track_id=tid_a,
+                        metrics={
+                            "partner_track_id": float(tid_b),
+                            "max_iou": round(max_iou, 3),
+                            "peak_rel_speed_bh_sec": round(peak_rel_speed, 3),
+                            "reversals": float(reversals),
+                        },
+                    )
+                )
+    return events
 
 
 def analyze_chunk_kinematics(
@@ -398,6 +521,8 @@ def analyze_chunk_kinematics(
                         metrics={"unattended_sec": round(dur, 2)},
                     )
                 )
+
+    events.extend(_detect_altercation_bursts(person_tracks, cfg))
 
     summary = {
         "tracked_persons": float(len(person_tracks)),

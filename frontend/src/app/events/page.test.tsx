@@ -163,3 +163,132 @@ it("loads unified videos, hides refuted alerts by default, shows evidence, saves
     expect(mocks.rebuildCaptions).toHaveBeenCalledWith("vid_hallway_1", 8, true);
   });
 });
+
+it("shapes risk heatmap sharply around sub-scene timeline_points and prefers focus bounds", async () => {
+  const { buildRiskHeatmap, getAlertFocusInterval } = await import("@/lib/hallwayLabels");
+  const alert = {
+    scene_id: "s1",
+    t_start: 0.07,
+    t_end: 9.2,
+    d1_risk_score: 0.69,
+    fused_risk_score: 0.75,
+    person_prob: 0.5,
+    vehicle_prob: 0.05,
+    behavior_label: "empty_corridor",
+    primary_color: "dark",
+    caption_priority: "high_risk",
+    action_tags: ["falling_collapsed"],
+    flags: {},
+    kinematics: { events: [] },
+    vlm_status: "confirmed",
+    vlm_confirmed: true,
+    vlm_reason: "Man falls.",
+    caption_summary: "Man falls.",
+    focus_t_start: 6.07,
+    focus_t_end: 9.2,
+    timeline_points: [
+      { t: 0.07, score: 0.05 },
+      { t: 3.0, score: 0.02 },
+      { t: 6.0, score: 0.55 },
+      { t: 8.7, score: 0.98 },
+      { t: 9.2, score: 0.9 },
+    ],
+  };
+  expect(getAlertFocusInterval(alert)).toEqual([6.07, 9.2]);
+  const heatmap = buildRiskHeatmap([alert], 9.2, 600);
+  expect(heatmap.length).toBe(10);
+  expect(heatmap[1]).toBeLessThan(0.2);
+  expect(heatmap[heatmap.length - 1]).toBeGreaterThan(0.6);
+});
+
+it("renders 5 orthogonal flags when physical_altercation and weapon_or_threatening are present", async () => {
+  const { AnomalyEvidenceCard } = await import("@/components/anomaly/AnomalyEvidenceCard");
+  render(
+    <AnomalyEvidenceCard
+      videoId="v_5flag"
+      alert={{
+        scene_id: "s_5f",
+        t_start: 1.0,
+        t_end: 8.0,
+        d1_risk_score: 0.72,
+        fused_risk_score: 0.81,
+        person_prob: 0.9,
+        vehicle_prob: 0.0,
+        behavior_label: "falling_or_fighting",
+        primary_color: "dark",
+        caption_priority: "high_risk",
+        action_tags: ["fighting_or_vandalism"],
+        flags: {
+          peering_or_tampering: 0.1,
+          object_drop_or_theft: 0.2,
+          evasive_behavior: 0.3,
+          physical_altercation: 0.88,
+          weapon_or_threatening: 0.74,
+        },
+        kinematics: { events: [] },
+        vlm_status: "confirmed",
+        vlm_confirmed: true,
+        vlm_reason: "Two people engaged in physical fight.",
+        caption_summary: "Two people shoving and fighting.",
+      }}
+      onSaveReview={vi.fn()}
+      onSeekTo={vi.fn()}
+    />
+  );
+  expect(screen.getAllByText(/ทะเลาะ \/ ทำร้ายร่างกาย/).length).toBeGreaterThanOrEqual(1);
+  expect(screen.getAllByText(/อาวุธ \/ ท่าทางข่มขู่/).length).toBeGreaterThanOrEqual(1);
+});
+
+it("handles needs_review status badge, summary count, heatmap retention, and 6th fire flag", async () => {
+  const { computeTriageSummary, buildRiskHeatmap, FILTERABLE_ANOMALY_TAGS } = await import(
+    "@/lib/hallwayLabels"
+  );
+  const { AnomalyEvidenceCard } = await import("@/components/anomaly/AnomalyEvidenceCard");
+
+  expect(FILTERABLE_ANOMALY_TAGS).toContain("fire_or_explosion");
+
+  const reviewAlert = {
+    scene_id: "s_rev",
+    t_start: 0.0,
+    t_end: 10.0,
+    d1_risk_score: 0.84,
+    fused_risk_score: 0.63,
+    person_prob: 0.9,
+    vehicle_prob: 0.0,
+    behavior_label: "falling_or_fighting",
+    primary_color: "dark",
+    caption_priority: "high_risk",
+    action_tags: ["fighting_or_vandalism", "fire_or_explosion"],
+    flags: {
+      peering_or_tampering: 0.1,
+      object_drop_or_theft: 0.15,
+      evasive_behavior: 0.2,
+      physical_altercation: 0.78,
+      weapon_or_threatening: 0.75,
+      fire_smoke_or_explosion: 0.66,
+    },
+    kinematics: { events: [] },
+    vlm_status: "needs_review" as const,
+    vlm_confirmed: false,
+    vlm_reason: "No clear physical blow visible.",
+    caption_summary: "Man holds pole near beds.",
+  };
+
+  const sum = computeTriageSummary([reviewAlert], 0.38);
+  expect(sum.needsReviewVlm).toBe(1);
+  expect(sum.refutedVlm).toBe(0);
+
+  const hm = buildRiskHeatmap([reviewAlert], 10.0, 100);
+  expect(hm.some((v) => v >= 0.6)).toBe(true);
+
+  render(
+    <AnomalyEvidenceCard
+      videoId="v_rev"
+      alert={reviewAlert}
+      onSaveReview={vi.fn()}
+      onSeekTo={vi.fn()}
+    />
+  );
+  expect(screen.getByText(/รอตรวจสอบ \(d1 สูง \/ VLM ปฏิเสธ\)/)).toBeInTheDocument();
+  expect(screen.getAllByText(/เปลวไฟ \/ ควัน \/ ระเบิด/).length).toBeGreaterThanOrEqual(1);
+});

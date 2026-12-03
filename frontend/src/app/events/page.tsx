@@ -167,6 +167,16 @@ export default function EventsPage() {
     );
   }, [selectedSceneId, filteredAlerts, allAlerts]);
 
+  const effectiveHighlightInterval = useMemo<[number, number] | null>(() => {
+    if (highlightInterval) return highlightInterval;
+    if (!selectedAlert) return null;
+    const risk = selectedAlert.fused_risk_score ?? selectedAlert.d1_risk_score ?? 0;
+    if (risk >= riskThreshold || selectedAlert.vlm_confirmed) {
+      return getAlertFocusInterval(selectedAlert);
+    }
+    return null;
+  }, [highlightInterval, selectedAlert, riskThreshold]);
+
   const triggerSeek = useCallback((time: number, interval?: [number, number]) => {
     setSeekTime(time);
     setSeekSeq((n) => n + 1);
@@ -326,8 +336,15 @@ export default function EventsPage() {
                 <div className="text-[11px] text-amber-700 dark:text-amber-300">
                   {isTh ? "แจ้งเตือนเสี่ยงสูง" : "High-Risk Alerts"}
                 </div>
-                <div className="text-lg font-mono font-bold text-amber-700 dark:text-amber-300">
-                  {summary.highRisk}
+                <div className="flex items-baseline gap-2">
+                  <span className="text-lg font-mono font-bold text-amber-700 dark:text-amber-300">
+                    {summary.highRisk}
+                  </span>
+                  {summary.needsReviewVlm > 0 && (
+                    <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                      {isTh ? `(+${summary.needsReviewVlm} รอตรวจสอบ)` : `(${summary.needsReviewVlm} review)`}
+                    </span>
+                  )}
                 </div>
               </div>
               <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2">
@@ -365,7 +382,7 @@ export default function EventsPage() {
                 duration={workspace.selectedVideo.duration_sec}
                 seekTime={seekTime}
                 seekSeq={seekSeq}
-                highlightInterval={highlightInterval}
+                highlightInterval={effectiveHighlightInterval}
                 heatmapData={riskHeatmap}
                 heatmapTone="risk"
                 heatmapLabel={

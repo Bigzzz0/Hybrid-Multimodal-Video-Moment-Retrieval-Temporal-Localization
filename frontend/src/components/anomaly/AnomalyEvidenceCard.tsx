@@ -4,6 +4,7 @@ import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import {
   Activity,
+  AlertTriangle,
   CheckCircle2,
   Download,
   HelpCircle,
@@ -19,6 +20,7 @@ import type {
 } from "@/lib/types";
 import { apiClient } from "@/lib/api";
 import {
+  BASELINE_ORTHOGONAL_FLAGS,
   getAlertFocusInterval,
   getHallwayTagMeta,
   ORTHOGONAL_FLAG_KEYS,
@@ -113,6 +115,11 @@ export const AnomalyEvidenceCard: React.FC<AnomalyEvidenceCardProps> = ({
                 <CheckCircle2 className="w-3.5 h-3.5" />
                 {isTh ? "Qwen3-VL ยืนยันผิดปกติ" : "Qwen3-VL Confirmed"}
               </span>
+            ) : alert.vlm_status === "needs_review" ? (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/40">
+                <AlertTriangle className="w-3.5 h-3.5" />
+                {isTh ? "รอตรวจสอบ (d1 สูง / VLM ปฏิเสธ)" : "Needs Review (d1 High)"}
+              </span>
             ) : alert.vlm_status === "refuted" ? (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-500/15 text-[var(--text-muted)] border border-[var(--line)]">
                 <XCircle className="w-3.5 h-3.5" />
@@ -179,8 +186,14 @@ export const AnomalyEvidenceCard: React.FC<AnomalyEvidenceCardProps> = ({
             {isTh ? "เหตุผลการยืนยันจาก Qwen3-VL-8B" : "Qwen3-VL-8B Verification Reason"}
           </p>
           <p className="text-[var(--text)] leading-relaxed">
-            {alert.vlm_reason ||
-              (isTh ? "ยังไม่มีคำอธิบายยืนยันจาก VLM สำหรับฉากนี้" : "No VLM confirmation reason recorded for this scene.")}
+            {alert.vlm_status === "needs_review"
+              ? `${
+                  isTh
+                    ? "VLM ปฏิเสธ แต่ d1-3B ตรวจพบสัญญาณเสี่ยงสูง (กรุณาตรวจสอบ): "
+                    : "VLM Refuted (Held for Review due to High d1-3B Consensus): "
+                }${alert.vlm_reason || "-"}`
+              : alert.vlm_reason ||
+                (isTh ? "ยังไม่มีคำอธิบายยืนยันจาก VLM สำหรับฉากนี้" : "No VLM confirmation reason recorded for this scene.")}
           </p>
         </div>
         <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3 space-y-1">
@@ -237,13 +250,15 @@ export const AnomalyEvidenceCard: React.FC<AnomalyEvidenceCardProps> = ({
           )}
         </div>
 
-        {/* 3 Orthogonal d1-3B Risk Flags */}
+        {/* Orthogonal d1-3B Risk Flags */}
         <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3 space-y-2">
           <p className="text-[11px] font-semibold text-[var(--text-muted)]">
             {isTh ? "ธงความเสี่ยงย่อย (d1-3B Orthogonal Flags)" : "d1-3B Orthogonal Risk Flags"}
           </p>
           <div className="space-y-2">
-            {ORTHOGONAL_FLAG_KEYS.map((key) => {
+            {ORTHOGONAL_FLAG_KEYS.filter(
+              (key) => BASELINE_ORTHOGONAL_FLAGS.has(key) || typeof alert.flags?.[key] === "number"
+            ).map((key) => {
               const prob = Math.min(1, Math.max(0, Number(alert.flags?.[key] ?? 0)));
               const pct = Math.round(prob * 100);
               const meta = getHallwayTagMeta(key);

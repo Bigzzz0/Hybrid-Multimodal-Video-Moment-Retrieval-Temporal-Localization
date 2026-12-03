@@ -155,7 +155,9 @@ class InferenceWorkerClient:
         self, request: D1TriageRequest, timeout_sec: Optional[float] = None
     ) -> D1TriageResponse:
         effective_timeout = (
-            timeout_sec if timeout_sec is not None else settings.LLAMA_SERVER_REQUEST_TIMEOUT_SEC
+            timeout_sec
+            if timeout_sec is not None
+            else max(240.0, float(settings.LLAMA_SERVER_REQUEST_TIMEOUT_SEC))
         )
         return self._post("/v1/d1/triage-scenes", request.model_dump(), D1TriageResponse, timeout_sec=effective_timeout)
 

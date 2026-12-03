@@ -35,6 +35,7 @@ class CaptionRequest(BaseModel):
     t_end: float = 0.0
     sample_fps: float = 2.0
     max_frames: int = 4
+    frame_labels: List[str] = Field(default_factory=list)
     expect_confirmation: bool = False
     suspected_tags: List[str] = Field(default_factory=list)
 

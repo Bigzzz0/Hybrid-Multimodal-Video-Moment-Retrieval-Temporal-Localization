@@ -277,10 +277,14 @@ export interface TriageAlertItem {
     peak_timestamps?: number[];
     summary?: Record<string, number>;
   };
-  vlm_status: "confirmed" | "refuted" | "unverified" | string;
+  vlm_status: "confirmed" | "refuted" | "needs_review" | "unverified" | string;
   vlm_confirmed: boolean;
   vlm_reason: string;
   caption_summary: string;
+  focus_t_start?: number;
+  focus_t_end?: number;
+  peak_t?: number;
+  timeline_points?: { t: number; score: number }[];
 }
 
 export interface TriageAlertsResponse {

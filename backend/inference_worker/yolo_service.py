@@ -17,6 +17,7 @@ from app.inference.contracts import (
 from inference_worker.kinematics import (
     BAG_CLASS_IDS,
     PERSON_CLASS_ID,
+    KinematicsConfig,
     TrackObservation,
     analyze_chunk_kinematics,
 )
@@ -34,6 +35,7 @@ class YoloTrackingService:
         self._tail_observations: List[TrackObservation] = []
         self._last_video_path: Optional[str] = None
         self._last_chunk_end: float = 0.0
+        self._kinematics_cfg = KinematicsConfig()
 
     def load(self) -> None:
         if self.model is not None:
@@ -166,7 +168,7 @@ class YoloTrackingService:
                                 person_count += 1
                             elif cid in VEHICLE_CLASS_IDS:
                                 vehicle_count += 1
-                            elif cid in BAG_CLASS_IDS and float(det_conf) >= 0.40:
+                            elif cid in BAG_CLASS_IDS and float(det_conf) >= self._kinematics_cfg.bag_min_conf:
                                 bag_count += 1
                             if tid >= 0:
                                 active_ids.append(tid)
@@ -217,7 +219,11 @@ class YoloTrackingService:
                 if tail_obs
                 else t_start
             )
-            kinematic_events, _ = analyze_chunk_kinematics(combined_obs, chunk_t_start=effective_chunk_start)
+            kinematic_events, _ = analyze_chunk_kinematics(
+                combined_obs,
+                chunk_t_start=effective_chunk_start,
+                config=self._kinematics_cfg,
+            )
             # Keep only events active inside this chunk interval so tail-only past events aren't re-emitted.
             kinematic_events = [
                 ev for ev in kinematic_events if float(ev.t_end) >= (t_start - 0.5)

@@ -7,6 +7,7 @@ installed yet.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -335,6 +336,28 @@ class VariantVLMService:
         data["reason"] = reason.group(1).strip() if reason else ""
         return data
 
+    @staticmethod
+    def _encode_frame_b64(path: str, max_side: int = 672) -> tuple[str, str]:
+        """Resize image to <= max_side px JPEG for llama.cpp to bound vision token usage."""
+        try:
+            from PIL import Image
+
+            with Image.open(path) as img:
+                rgb = img.convert("RGB")
+                longest = max(rgb.width, rgb.height)
+                if longest > max_side:
+                    scale = max_side / float(longest)
+                    new_w = max(64, int(round(rgb.width * scale)))
+                    new_h = max(64, int(round(rgb.height * scale)))
+                    rgb = rgb.resize((new_w, new_h), Image.Resampling.BILINEAR)
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=85)
+                return "image/jpeg", base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception:
+            mime = mimetypes.guess_type(path)[0] or "image/jpeg"
+            with open(path, "rb") as image_file:
+                return mime, base64.b64encode(image_file.read()).decode("ascii")
+
     def _generate_frames(self, paths: List[str], prompt: str, max_new_tokens: int, frame_labels: Optional[List[str]] = None) -> str:
         if self.variant.runtime == "llama_cpp":
             if not self.server_process or self.server_process.poll() is not None:
@@ -342,27 +365,30 @@ class VariantVLMService:
             try:
                 import httpx
                 content: List[Dict[str, Any]] = []
+                request_timeout = float(getattr(settings, "LLAMA_SERVER_REQUEST_TIMEOUT_SEC", 120.0) or 120.0)
                 for index, path in enumerate(paths):
                     if not path or not os.path.exists(path):
                         continue
-                    mime = mimetypes.guess_type(path)[0] or "image/jpeg"
-                    with open(path, "rb") as image_file:
-                        encoded = base64.b64encode(image_file.read()).decode("ascii")
+                    mime, encoded = self._encode_frame_b64(path, max_side=672)
                     if frame_labels is not None and index < len(frame_labels):
                         content.append({"type": "text", "text": frame_labels[index]})
                     content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
                 content.append({"type": "text", "text": prompt})
                 response = None
-                for _ in range(3):
+                for attempt in range(3):
                     try:
                         response = httpx.post(
                             f"http://127.0.0.1:{self.server_port}/v1/chat/completions",
                             json={"messages": [{"role": "user", "content": content}], "max_tokens": max(16, int(max_new_tokens)), "temperature": 0},
-                            timeout=60.0,
+                            timeout=request_timeout,
                         )
                         if response.status_code < 500:
                             break
+                    except httpx.TimeoutException as exc:
+                        raise VLMBackendError(f"llama.cpp completion timed out after {request_timeout}s") from exc
                     except Exception:
+                        if attempt == 2:
+                            raise
                         time.sleep(1.0)
                 if response is None or response.status_code >= 400:
                     raise VLMBackendError(f"llama.cpp completion failed: {response.text if response is not None else 'no response'}")
@@ -429,7 +455,9 @@ class VariantVLMService:
                 # deterministic fallback, never a cloud call.
                 pass
         paths = list(getattr(request, "frame_paths", []) or [])
-        return self._generate_frames(paths, prompt, max_new_tokens)
+        req_labels = list(getattr(request, "frame_labels", []) or [])
+        labels = req_labels if req_labels and len(req_labels) == len(paths) else None
+        return self._generate_frames(paths, prompt, max_new_tokens, frame_labels=labels)
 
     def _generate_video(self, video_path: str, prompt: str, max_new_tokens: int, fps: float) -> str:
         import torch
@@ -455,6 +483,7 @@ class VariantVLMService:
     def caption(self, request: CaptionRequest) -> CaptionResponse:
         expect_conf = bool(getattr(request, "expect_confirmation", False))
         suspected = [str(t) for t in (getattr(request, "suspected_tags", None) or []) if t]
+        has_frame_labels = bool(getattr(request, "frame_labels", None))
         if request.prompt:
             prompt = request.prompt
         else:
@@ -463,17 +492,24 @@ class VariantVLMService:
                 "Return exactly one compact JSON object with keys summary, objects, attributes, actions, relations, temporal_events, uncertainty"
                 + (", confirmed_anomaly, action_tags, confirmation_reason" if expect_conf else "")
                 + ". Keep summary under 20 words and each array to at most 4 short items. Use empty arrays when absent. "
-                "Do not use markdown, OCR, subtitles, audio, names, identities, timestamps or face recognition."
+                + (
+                    "Frames labeled 'Before scene' provide earlier context only; describe summary strictly for the 'Current scene' frames. "
+                    if has_frame_labels
+                    else ""
+                )
+                + "Do not use markdown, OCR, subtitles, audio, names, identities or face recognition."
             )
         if expect_conf and "confirmed_anomaly" not in prompt:
-            tags_str = ", ".join(suspected) if suspected else "suspicious hallway behavior"
+            tags_str = ", ".join(suspected) if suspected else "suspicious surveillance behavior"
             prompt += (
-                f" Also visually confirm or refute suspected hallway anomaly ({tags_str}): "
-                "include boolean confirmed_anomaly (false for benign routine actions like tying shoes, chatting, or mopping), "
-                "action_tags (array of matching snake_case tags), and concise confirmation_reason (under 20 words)."
+                f" Also visually confirm or refute suspected surveillance anomaly ({tags_str}): "
+                "include boolean confirmed_anomaly (false only for clearly routine benign actions like normal walking, standing, chatting, shopping, or mopping), "
+                "action_tags (array of matching snake_case tags such as falling_collapsed, unattended_bag_drop, fighting_or_vandalism, peering_or_tampering, object_drop_or_theft, evasive_behavior, fire_or_explosion, running_rushing, loitering_pacing, bending_picking_up), "
+                "and concise confirmation_reason (under 20 words)."
             )
         started = time.perf_counter()
-        raw = self._generate(request, prompt, max(int(request.max_new_tokens), settings.VLM_CAPTION_MAX_NEW_TOKENS))
+        target_tokens = int(request.max_new_tokens) if int(getattr(request, "max_new_tokens", 0) or 0) > 0 else settings.VLM_CAPTION_MAX_NEW_TOKENS
+        raw = self._generate(request, prompt, target_tokens)
         data = self._extract_json(raw)
         json_repaired = False
         if not data:

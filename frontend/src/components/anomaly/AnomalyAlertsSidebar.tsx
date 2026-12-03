@@ -274,9 +274,16 @@ export const AnomalyAlertsSidebar: React.FC<AnomalyAlertsSidebarProps> = ({
                   {/* Metadata */}
                   <div className="flex-1 min-w-0 space-y-1">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-xs font-bold text-[var(--text)]">
-                        {formatClock(focusStart)} – {formatClock(focusEnd)}
-                      </span>
+                      <div className="min-w-0 flex items-baseline gap-1.5 flex-wrap">
+                        <span className="font-mono text-xs font-bold text-[var(--text)]">
+                          {formatClock(focusStart)} – {formatClock(focusEnd)}
+                        </span>
+                        {(focusStart - alert.t_start > 1.0 || alert.t_end - focusEnd > 1.0) && (
+                          <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                            ({isTh ? "ฉาก" : "Scene"} {formatClock(alert.t_start)}–{formatClock(alert.t_end)})
+                          </span>
+                        )}
+                      </div>
                       <span
                         className={`font-mono text-xs font-bold px-1.5 py-0.5 rounded-md ${
                           alert.vlm_status === "refuted"
@@ -296,6 +303,11 @@ export const AnomalyAlertsSidebar: React.FC<AnomalyAlertsSidebarProps> = ({
                         <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30">
                           <CheckCircle2 className="w-3 h-3" />
                           {isTh ? "VLM ยืนยันผิดปกติ" : "VLM Confirmed"}
+                        </span>
+                      ) : alert.vlm_status === "needs_review" ? (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/40">
+                          <AlertTriangle className="w-3 h-3" />
+                          {isTh ? "รอตรวจสอบ (d1 สูง / VLM ปฏิเสธ)" : "Needs Review (d1 High)"}
                         </span>
                       ) : alert.vlm_status === "refuted" ? (
                         <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-500/15 text-[var(--text-muted)] border border-[var(--line)]">
@@ -348,7 +360,9 @@ export const AnomalyAlertsSidebar: React.FC<AnomalyAlertsSidebarProps> = ({
                 {/* Short summary or VLM reason */}
                 {(alert.vlm_reason || alert.caption_summary) && (
                   <p className="text-[11px] text-[var(--text-muted)] line-clamp-2 border-t border-[var(--line)]/60 pt-1.5">
-                    {alert.vlm_reason || alert.caption_summary}
+                    {alert.vlm_status === "needs_review" && alert.vlm_reason
+                      ? `${isTh ? "VLM ปฏิเสธ แต่ d1 เสี่ยงสูง: " : "VLM Refuted (High d1): "}${alert.vlm_reason}`
+                      : alert.vlm_reason || alert.caption_summary}
                   </p>
                 )}
               </button>

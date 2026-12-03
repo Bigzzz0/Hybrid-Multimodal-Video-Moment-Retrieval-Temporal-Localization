@@ -1,4 +1,5 @@
 import os
+import shutil
 import uuid
 import datetime
 import json
@@ -18,6 +19,19 @@ from app.retrieval.grounding import grounding_orchestrator
 from app.retrieval.vlm_artifacts import vlm_artifact_store
 from app.inference.vlm_registry import get_variant
 from app.inference.contracts import CaptionRequest, CaptionResponse
+
+
+def is_strong_triage_signal(triage_risk: float, max_flag: float) -> bool:
+    """Return True when Stage-3 triage risk or peak flag crosses the strong-signal review threshold."""
+    threshold = float(getattr(settings, "D1_NEEDS_REVIEW_THRESHOLD", 0.50))
+    return float(triage_risk) >= threshold or float(max_flag) >= threshold
+
+
+def compute_needs_review_fused_score(triage_risk: float) -> float:
+    """Compute bounded [0.45, 0.68] fused risk score above D1_RISK_THRESHOLD for needs_review scenes."""
+    floor = max(0.45, min(0.68, round(float(getattr(settings, "D1_RISK_THRESHOLD", 0.38)) + 0.02, 4)))
+    return round(max(floor, min(0.68, float(triage_risk) * 0.75)), 4)
+
 
 class ProgressiveIngestionManager:
     """Orchestrates Progressive Two-Phase Video Ingestion and Visual-Centric Feature Extraction."""
@@ -363,8 +377,13 @@ class ProgressiveIngestionManager:
         # 5A. Compute Normalized Inter-Frame Pixel Motion
         pixel_motion_values = [0.0]
         for idx in range(1, len(all_sampled_images)):
-            p_mot = compute_pixel_motion(all_sampled_images[idx - 1], all_sampled_images[idx])
-            pixel_motion_values.append(p_mot)
+            prev_sid = all_sampled_meta[idx - 1].get("scene_id")
+            curr_sid = all_sampled_meta[idx].get("scene_id")
+            if prev_sid != curr_sid:
+                pixel_motion_values.append(0.0)
+            else:
+                p_mot = compute_pixel_motion(all_sampled_images[idx - 1], all_sampled_images[idx])
+                pixel_motion_values.append(p_mot)
 
         if len(pixel_motion_values) > 1:
             p5 = float(np.percentile(pixel_motion_values, 5))
@@ -730,33 +749,110 @@ class ProgressiveIngestionManager:
         scenes: list[dict],
         choose_frames_fn,
         kinematics_by_scene: Optional[Dict[str, Dict[str, Any]]] = None,
+        frames_by_scene: Optional[Dict[str, list[dict[str, Any]]]] = None,
     ) -> dict[str, Any]:
-        """Score all scenes with LiquidAI/d1-3B, persist d1_triage_v2, and unload d1."""
+        """Score scenes (and active sub-windows) with LiquidAI/d1-3B, persist d1_triage_v2, and unload d1."""
         from app.inference.client import inference_client
         from app.inference.contracts import D1SceneTriageItem, D1TriageRequest
 
         kin_map = kinematics_by_scene or {}
+        frames_map = frames_by_scene or {}
         triage_items = []
+        subwindow_meta: Dict[str, tuple[str, float, float]] = {}
+
         for scene in scenes:
             sid = str(scene.get("id"))
+            t0 = float(scene.get("t_start", 0.0))
+            t1 = float(scene.get("t_end", 0.0))
+            duration = max(0.0, t1 - t0)
+            scene_kin = kin_map.get(sid) or {}
+            kin_events = list(scene_kin.get("events") or [])
+            telemetry = dict(scene_kin.get("summary") or {})
+
             paths, _ = choose_frames_fn(sid)
             if paths:
-                scene_kin = kin_map.get(sid) or {}
                 triage_items.append(
                     D1SceneTriageItem(
                         scene_id=sid,
-                        t_start=float(scene.get("t_start", 0.0)),
-                        t_end=float(scene.get("t_end", 0.0)),
+                        t_start=t0,
+                        t_end=t1,
                         frame_paths=paths[:4],
-                        kinematic_telemetry=dict(scene_kin.get("summary") or {}),
-                        kinematic_events=list(scene_kin.get("events") or []),
+                        kinematic_telemetry=telemetry,
+                        kinematic_events=kin_events,
                     )
                 )
+
+            scene_rows = sorted(
+                frames_map.get(sid) or [],
+                key=lambda r: float(r.get("timestamp", 0.0)),
+            )
+            tracked_actors = float(telemetry.get("tracked_actors", 0.0) or 0.0)
+            max_intra_motion = max(
+                (float(r.get("transition_energy", 0.0) or 0.0) for r in scene_rows),
+                default=0.0,
+            )
+            if (
+                duration > 7.0
+                and len(scene_rows) >= 6
+                and (bool(kin_events) or tracked_actors > 0.0 or max_intra_motion >= 0.15)
+            ):
+                cand_windows: list[tuple[int, float, int, float, float, list[dict[str, Any]]]] = []
+                win_start = t0
+                while win_start < t1 - 2.0:
+                    win_end = min(t1, win_start + 6.0)
+                    win_rows = [
+                        r
+                        for r in scene_rows
+                        if (win_start - 0.1) <= float(r.get("timestamp", 0.0)) <= (win_end + 0.1)
+                    ]
+                    if len(win_rows) >= 3:
+                        win_kin = [
+                            ev
+                            for ev in kin_events
+                            if float(ev.get("t_end", 0.0)) >= win_start
+                            and float(ev.get("t_start", 0.0)) <= win_end
+                        ]
+                        win_motion = max(
+                            (float(r.get("transition_energy", 0.0) or 0.0) for r in win_rows),
+                            default=0.0,
+                        )
+                        cand_windows.append(
+                            (len(win_kin), win_motion, len(win_rows), win_start, win_end, win_rows)
+                        )
+                    if win_end >= t1:
+                        break
+                    win_start += 3.0
+
+                if len(cand_windows) > 3:
+                    cand_windows.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+                    cand_windows = sorted(cand_windows[:3], key=lambda item: item[3])
+
+                for w_idx, (_, _, _, w_start, w_end, w_rows) in enumerate(cand_windows):
+                    w_id = f"{sid}__win_{w_idx}"
+                    picks = np.linspace(0, len(w_rows) - 1, min(4, len(w_rows))).round().astype(int).tolist()
+                    w_paths = [str(w_rows[idx]["frame_path"]) for idx in picks]
+                    w_kin = [
+                        ev
+                        for ev in kin_events
+                        if float(ev.get("t_end", 0.0)) >= w_start
+                        and float(ev.get("t_start", 0.0)) <= w_end
+                    ]
+                    triage_items.append(
+                        D1SceneTriageItem(
+                            scene_id=w_id,
+                            t_start=w_start,
+                            t_end=w_end,
+                            frame_paths=w_paths,
+                            kinematic_telemetry=telemetry,
+                            kinematic_events=w_kin,
+                        )
+                    )
+                    subwindow_meta[w_id] = (sid, w_start, w_end)
         if not triage_items:
             return {}
 
         triage_results = []
-        batch_size = 16
+        batch_size = 6
         try:
             for start_idx in range(0, len(triage_items), batch_size):
                 batch = triage_items[start_idx : start_idx + batch_size]
@@ -771,7 +867,38 @@ class ProgressiveIngestionManager:
             except Exception:
                 pass
 
-        by_scene = {r.scene_id: r for r in triage_results}
+        raw_by_id = {r.scene_id: r for r in triage_results}
+        windows_by_parent: Dict[str, list[str]] = {}
+        for w_id, (parent_sid, _, _) in subwindow_meta.items():
+            windows_by_parent.setdefault(parent_sid, []).append(w_id)
+
+        focus_windows: Dict[str, tuple[float, float]] = {}
+        by_scene: Dict[str, Any] = {}
+        for scene in scenes:
+            sid = str(scene.get("id"))
+            cands = []
+            if sid in raw_by_id:
+                cands.append((sid, raw_by_id[sid]))
+            for w_id in windows_by_parent.get(sid, []):
+                if w_id in raw_by_id:
+                    cands.append((w_id, raw_by_id[w_id]))
+            if not cands:
+                continue
+            win_id, best_res = max(
+                cands,
+                key=lambda pair: float(getattr(pair[1], "fused_risk_score", 0.0) or 0.0),
+            )
+            if win_id != sid and win_id in subwindow_meta:
+                _, fw_t0, fw_t1 = subwindow_meta[win_id]
+                focus_windows[sid] = (fw_t0, fw_t1)
+                by_scene[sid] = best_res.model_copy(update={"scene_id": sid})
+            else:
+                by_scene[sid] = best_res
+
+        if not hasattr(self, "_d1_focus_windows") or not isinstance(self._d1_focus_windows, dict):
+            self._d1_focus_windows = {}
+        self._d1_focus_windows[str(video_id)] = focus_windows
+
         rows = self._build_d1_triage_v2_rows(
             video_id=video_id,
             scenes=scenes,
@@ -934,16 +1061,32 @@ class ProgressiveIngestionManager:
         scenes = sorted(scenes, key=lambda row: float(row.get("t_start", 0.0)))
         if not scenes:
             return
+        video_path = ""
+        try:
+            vrows = db_manager.get_table("videos").search().where(f"id = '{video_id}'").limit(1).to_list()
+            if vrows:
+                video_path = str(vrows[0].get("filepath") or "")
+        except Exception:
+            pass
 
         vid_str = str(video_id)
         self.active_caption_jobs.add(vid_str)
+        try:
+            meta_cols = set(db_manager.get_table("vlm_artifact_metadata_v1").schema.names)
+            supports_versioned_meta = "active_artifact_version" in meta_cols
+        except Exception:
+            supports_versioned_meta = True
         previous_metadata = vlm_artifact_store.metadata(video_id, primary.backend) or {}
         active_version = str(previous_metadata.get("active_artifact_version") or "")
         if not active_version and previous_metadata.get("status") == "ready":
             active_version = settings.VLM_ARTIFACT_VERSION
         pending_version = str(previous_metadata.get("pending_artifact_version") or "")
         if force:
-            job_version = f"{settings.VLM_ARTIFACT_VERSION}:{uuid.uuid4().hex[:10]}"
+            job_version = (
+                f"{settings.VLM_ARTIFACT_VERSION}:{uuid.uuid4().hex[:10]}"
+                if supports_versioned_meta
+                else settings.VLM_ARTIFACT_VERSION
+            )
             existing = []
             existing_ids = set()
         elif pending_version and previous_metadata.get("build_status", previous_metadata.get("status")) in {"running", "error", "interrupted"}:
@@ -956,7 +1099,11 @@ class ProgressiveIngestionManager:
             # Never overwrite the active scene rows while rebuilding.  The
             # active pointer changes only after every scene in this version
             # has a valid Q6/fallback artifact.
-            job_version = f"{settings.VLM_ARTIFACT_VERSION}:{uuid.uuid4().hex[:10]}"
+            job_version = (
+                f"{settings.VLM_ARTIFACT_VERSION}:{uuid.uuid4().hex[:10]}"
+                if supports_versioned_meta
+                else settings.VLM_ARTIFACT_VERSION
+            )
             existing = []
             existing_ids = set()
         else:
@@ -981,22 +1128,50 @@ class ProgressiveIngestionManager:
         kinematics_by_scene = self._load_video_kinematics(video_id)
         kin_severity = {
             "falling_collapsed": 5,
+            "altercation_proximity_burst": 5,
+            "fighting_or_vandalism": 5,
             "unattended_bag_drop": 4,
             "running_rushing": 3,
             "bending_picking_up": 2,
             "loitering_pacing": 1,
         }
+        frames_by_scene: Dict[str, list[dict[str, Any]]] = {}
+        for row in frames:
+            fpath = str(row.get("frame_path", ""))
+            if fpath and os.path.exists(fpath):
+                frames_by_scene.setdefault(str(row.get("scene_id")), []).append(row)
+        for sid_rows in frames_by_scene.values():
+            sid_rows.sort(key=lambda r: float(r.get("timestamp", 0.0)))
 
-        def choose_frames(scene_id: str):
-            group = sorted(
-                [row for row in frames if str(row.get("scene_id")) == str(scene_id) and os.path.exists(str(row.get("frame_path", "")))],
-                key=lambda row: float(row.get("timestamp", 0.0)),
-            )
+        def choose_frames(
+            scene_id: str,
+            focus_window: Optional[tuple[float, float]] = None,
+            limit: Optional[int] = None,
+        ):
+            group = list(frames_by_scene.get(str(scene_id)) or [])
             if not group:
                 return [], []
-            count = min(len(group), max(1, effective_frame_limit))
+            if focus_window is not None:
+                fw_t0, fw_t1 = focus_window
+                focused = [
+                    row
+                    for row in group
+                    if (fw_t0 - 0.5) <= float(row.get("timestamp", 0.0)) <= (fw_t1 + 0.5)
+                ]
+                if len(focused) >= 2:
+                    group = focused
+            target_limit = max(1, int(limit if limit is not None else effective_frame_limit))
+            count = min(len(group), target_limit)
             scene_kin = kinematics_by_scene.get(str(scene_id)) or {}
             kin_events = list(scene_kin.get("events") or [])
+            if focus_window is not None:
+                fw_t0, fw_t1 = focus_window
+                kin_events = [
+                    ev
+                    for ev in kin_events
+                    if float(ev.get("t_end", 0.0)) >= (fw_t0 - 0.5)
+                    and float(ev.get("t_start", 0.0)) <= (fw_t1 + 0.5)
+                ]
             if kin_events and len(group) > count:
                 primary_ev = max(
                     kin_events,
@@ -1010,6 +1185,21 @@ class ProgressiveIngestionManager:
                 scene_t0 = float(group[0].get("timestamp", 0.0))
                 pre_ts = max(scene_t0, min(ev_start, peak_ts - 2.0))
                 targets = [pre_ts, peak_ts - 1.0, peak_ts, peak_ts + 1.0]
+            elif len(group) > count and any(float(r.get("transition_energy", 0.0) or 0.0) > 0.0 for r in group):
+                peak_row = max(group, key=lambda r: float(r.get("transition_energy", 0.0) or 0.0))
+                peak_ts = float(peak_row.get("timestamp", group[len(group) // 2].get("timestamp", 0.0)))
+                scene_t0 = float(group[0].get("timestamp", 0.0))
+                scene_t1 = float(group[-1].get("timestamp", peak_ts))
+                targets = [
+                    max(scene_t0, peak_ts - 1.5),
+                    max(scene_t0, peak_ts - 0.5),
+                    peak_ts,
+                    min(scene_t1, peak_ts + 1.0),
+                ]
+            else:
+                targets = []
+
+            if targets:
                 picked_indices: list[int] = []
                 for target in targets:
                     best_idx = min(
@@ -1034,6 +1224,85 @@ class ProgressiveIngestionManager:
             selected = [group[index] for index in indexes]
             return [str(row["frame_path"]) for row in selected], [float(row.get("timestamp", 0.0)) for row in selected]
 
+        def _build_targeted_guidance(tags: Optional[list[str]]) -> str:
+            tag_set = {str(t).strip().lower() for t in (tags or []) if t}
+            hints: list[str] = []
+            if tag_set & {
+                "physical_altercation",
+                "weapon_or_threatening",
+                "fighting_or_vandalism",
+                "altercation_proximity_burst",
+                "falling_or_fighting",
+            }:
+                hints.append(
+                    "Check carefully for threatening gestures, striking, lunging, cornering, pushing, shoving, "
+                    "or weapons/objects used to intimidate or assault someone (distinguish from routine carrying, cleaning/mopping, or friendly interaction)."
+                )
+            if tag_set & {"object_drop_or_theft", "unattended_bag_drop", "peering_or_tampering"}:
+                hints.append(
+                    "Check carefully for concealing items or merchandise inside clothing or bags, snatching property, "
+                    "prying/forcing locks, or leaving an unattended bag/box behind while walking away (distinguish from routine browsing or carrying belongings)."
+                )
+            if tag_set & {"fire_or_explosion", "fire_smoke_or_explosion"}:
+                hints.append(
+                    "Check carefully for visible flames, active smoke plumes, bright blast flashes, sparks, or burning objects/vehicles."
+                )
+            return (" " + " ".join(hints)) if hints else ""
+
+        def _sample_dense_raw_frames(
+            src_video: str,
+            w_start: float,
+            w_end: float,
+            count: int,
+            out_dir: Path,
+        ) -> tuple[list[str], list[float]]:
+            if not src_video or not os.path.exists(src_video) or count <= 0:
+                return [], []
+            import cv2
+
+            out_dir.mkdir(parents=True, exist_ok=True)
+            cap = cv2.VideoCapture(src_video)
+            if not cap.isOpened():
+                return [], []
+            try:
+                fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
+                if fps <= 0.0:
+                    fps = 25.0
+                total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                t0 = max(0.0, float(w_start))
+                t1 = max(t0 + 0.1, float(w_end))
+                sample_ts = np.linspace(t0, t1, count).tolist()
+                dense_paths: list[str] = []
+                dense_ts: list[float] = []
+                seen_frames: set[int] = set()
+                for idx, ts in enumerate(sample_ts):
+                    frame_idx = max(0, int(round(ts * fps)))
+                    if total_f > 0:
+                        frame_idx = min(total_f - 1, frame_idx)
+                    if frame_idx in seen_frames:
+                        continue
+                    seen_frames.add(frame_idx)
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        continue
+                    h, w = frame.shape[:2]
+                    longest = max(h, w)
+                    if longest > 672:
+                        scale = 672.0 / float(longest)
+                        frame = cv2.resize(
+                            frame,
+                            (max(64, int(round(w * scale))), max(64, int(round(h * scale)))),
+                            interpolation=cv2.INTER_AREA,
+                        )
+                    fpath = out_dir / f"dense_{idx:02d}_{ts:.2f}s.jpg"
+                    cv2.imwrite(str(fpath), frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+                    dense_paths.append(str(fpath))
+                    dense_ts.append(round(float(frame_idx) / fps, 3))
+                return dense_paths, dense_ts
+            finally:
+                cap.release()
+
         def caption_with_backend(
             backend: str,
             paths: list[str],
@@ -1041,6 +1310,8 @@ class ProgressiveIngestionManager:
             max_frames: int,
             expect_confirmation: bool = False,
             suspected_tags: Optional[list[str]] = None,
+            frame_labels: Optional[list[str]] = None,
+            max_new_tokens_override: Optional[int] = None,
         ):
             base_prompt = (
                 "Analyze visible visual content in these chronological CCTV/surveillance video frames. "
@@ -1053,27 +1324,39 @@ class ProgressiveIngestionManager:
             )
             if expect_confirmation:
                 tags_hint = ", ".join(suspected_tags or []) or "general_anomaly"
+                pre_note = (
+                    " Frames labeled 'Before scene' show earlier context only; describe summary strictly for 'Current scene' frames."
+                    if frame_labels
+                    else ""
+                )
+                targeted_note = _build_targeted_guidance(suspected_tags)
                 prompt_text = (
-                    f"{base_prompt} Also verify whether a genuine university hallway anomaly or suspicious behavior "
-                    f"(suspected: {tags_hint}) actually occurs across these frames, vs routine hallway activity "
-                    "(normal walking, standing and chatting, or normal camera perspective). Include three extra JSON keys: "
+                    f"{base_prompt}{pre_note}{targeted_note} Also verify whether a genuine surveillance anomaly or suspicious behavior "
+                    f"(suspected: {tags_hint}) actually occurs across these frames, vs routine normal activity "
+                    "(normal walking, shopping, standing and chatting, or normal camera perspective). Include three extra JSON keys: "
                     "confirmed_anomaly (boolean true/false), action_tags (array of matching canonical tags from "
                     "[loitering_pacing, running_rushing, bending_picking_up, falling_collapsed, unattended_bag_drop, "
-                    "peering_or_tampering, object_drop_or_theft, evasive_behavior, fighting_or_vandalism]), "
+                    "peering_or_tampering, object_drop_or_theft, evasive_behavior, fighting_or_vandalism, fire_or_explosion]), "
                     "and confirmation_reason (short <=20-word visual justification). Do not include markdown or extra keys."
                 )
             else:
                 prompt_text = f"{base_prompt} Do not include markdown or extra keys."
+            target_tokens = (
+                int(max_new_tokens_override)
+                if max_new_tokens_override is not None
+                else max(512, int(settings.CAPTION_MAX_NEW_TOKENS))
+            )
             request = CaptionRequest(
                 scene_id="",
                 frame_paths=paths[:max_frames],
                 timestamps=timestamps[:max_frames],
                 prompt=prompt_text,
                 prompt_version=settings.CAPTION_PROMPT_VERSION,
-                max_new_tokens=max(512, int(settings.CAPTION_MAX_NEW_TOKENS)),
+                max_new_tokens=target_tokens,
                 vlm_backend=backend,
                 release_after=False,
                 max_frames=max_frames,
+                frame_labels=list(frame_labels or [])[:max_frames],
                 expect_confirmation=expect_confirmation,
                 suspected_tags=list(suspected_tags or []),
             )
@@ -1100,11 +1383,54 @@ class ProgressiveIngestionManager:
                 )
                 return
 
+        chron_scenes = sorted(
+            scenes,
+            key=lambda s: (float(s.get("t_start", 0.0)), float(s.get("t_end", 0.0))),
+        )
+        prev_scene_by_id: Dict[str, dict] = {}
+        for pos in range(1, len(chron_scenes)):
+            curr_s = chron_scenes[pos]
+            prev_s = chron_scenes[pos - 1]
+            if (float(curr_s.get("t_start", 0.0)) - float(prev_s.get("t_end", 0.0))) <= 5.0:
+                prev_scene_by_id[str(curr_s.get("id"))] = prev_s
+
+        prior_triage_updates: Dict[str, Dict[str, Any]] = {}
+        if existing_ids:
+            try:
+                prior_rows = (
+                    db_manager.get_table("d1_triage_v2")
+                    .search()
+                    .where(f"video_id = '{video_id}'")
+                    .limit(10000)
+                    .to_list()
+                )
+                for prow in prior_rows:
+                    psid = str(prow.get("scene_id") or "")
+                    pvlm_status = str(prow.get("vlm_status") or "unverified")
+                    if psid in existing_ids and pvlm_status != "unverified":
+                        try:
+                            ptags = json.loads(str(prow.get("action_tags_json") or "[]"))
+                        except Exception:
+                            ptags = []
+                        prior_triage_updates[psid] = {
+                            "vlm_status": pvlm_status,
+                            "vlm_confirmed": bool(prow.get("vlm_confirmed", False)),
+                            "vlm_reason": str(prow.get("vlm_reason") or ""),
+                            "fused_risk_score": float(prow.get("fused_risk_score", 0.0) or 0.0),
+                            "action_tags": ptags if isinstance(ptags, list) else [],
+                        }
+            except Exception:
+                pass
+
         triage_by_scene: Dict[str, Any] = {}
         if settings.ENABLE_D1_TRIAGE and settings.INFERENCE_WORKER_ENABLED:
             try:
                 triage_by_scene = self._run_d1_triage_stage(
-                    video_id, scenes, choose_frames, kinematics_by_scene=kinematics_by_scene
+                    video_id,
+                    scenes,
+                    choose_frames,
+                    kinematics_by_scene=kinematics_by_scene,
+                    frames_by_scene=frames_by_scene,
                 )
                 if triage_by_scene:
                     # Prioritize highest-risk scenes before routine ones.
@@ -1117,7 +1443,11 @@ class ProgressiveIngestionManager:
                 logger.warning(f"Stage 2 d1 triage failed for {video_id}, falling back to full VLM captioning: {triage_exc}")
                 triage_by_scene = {}
 
-        vlm_triage_updates: Dict[str, Dict[str, Any]] = {}
+        focus_map = (getattr(self, "_d1_focus_windows", None) or {}).get(str(video_id), {})
+        vlm_triage_updates: Dict[str, Dict[str, Any]] = dict(prior_triage_updates)
+
+        pass2_count = 0
+        MAX_PASS2_SCENES_PER_VIDEO = 4
         try:
             for index, scene in enumerate(scenes):
                 if str(video_id) in self.cancelled_caption_jobs:
@@ -1127,12 +1457,26 @@ class ProgressiveIngestionManager:
                 scene_id = str(scene.get("id"))
                 if scene_id in existing_ids:
                     continue
-                paths, timestamps = choose_frames(scene_id)
+                triage = triage_by_scene.get(scene_id)
+                triage_risk = self._effective_triage_risk(triage)
+                max_triage_flag = (
+                    max((float(v or 0.0) for v in (getattr(triage, "flags", None) or {}).values()), default=0.0)
+                    if triage is not None
+                    else 0.0
+                )
+                is_high_risk_triage = (
+                    triage is not None and triage_risk >= float(settings.D1_RISK_THRESHOLD)
+                )
+                focus_win = focus_map.get(scene_id) if is_high_risk_triage else None
+                pass1_limit = (
+                    max(effective_frame_limit, 6)
+                    if (is_high_risk_triage and is_strong_triage_signal(triage_risk, max_triage_flag))
+                    else None
+                )
+                paths, timestamps = choose_frames(scene_id, focus_window=focus_win, limit=pass1_limit)
                 if not paths:
                     continue
 
-                triage = triage_by_scene.get(scene_id)
-                triage_risk = self._effective_triage_risk(triage)
                 if (
                     triage is not None
                     and settings.D1_SELECTIVE_CAPTION_ONLY
@@ -1175,20 +1519,48 @@ class ProgressiveIngestionManager:
                         )
                     continue
 
-                is_high_risk_triage = (
-                    triage is not None and triage_risk >= float(settings.D1_RISK_THRESHOLD)
-                )
                 suspected_tags = list(getattr(triage, "action_tags", []) or []) if is_high_risk_triage else []
+                req_paths = list(paths)
+                req_timestamps = list(timestamps)
+                req_labels: list[str] = []
+                scene_dur = max(0.0, float(scene.get("t_end", 0.0)) - float(scene.get("t_start", 0.0)))
+                if is_high_risk_triage and len(scenes) > 1 and scene_dur < 6.0:
+                    prev_scene = prev_scene_by_id.get(scene_id)
+                    if prev_scene is not None:
+                        prev_rows = sorted(
+                            frames_by_scene.get(str(prev_scene.get("id"))) or [],
+                            key=lambda r: float(r.get("timestamp", 0.0)),
+                        )
+                        if prev_rows:
+                            pre_picks = (
+                                [prev_rows[len(prev_rows) // 2], prev_rows[-1]]
+                                if len(prev_rows) >= 2
+                                else [prev_rows[-1]]
+                            )
+                            pre_paths = [str(r["frame_path"]) for r in pre_picks]
+                            pre_ts = [float(r.get("timestamp", 0.0)) for r in pre_picks]
+                            cur_cap = max(2, 8 - len(pre_paths))
+                            cur_paths = req_paths[:cur_cap]
+                            cur_ts = req_timestamps[:cur_cap]
+                            req_paths = pre_paths + cur_paths
+                            req_timestamps = pre_ts + cur_ts
+                            req_labels = [
+                                f"Before scene ({t_sec:.1f}s) - prior context only:" for t_sec in pre_ts
+                            ] + [
+                                f"Current scene ({t_sec:.1f}s):" for t_sec in cur_ts
+                            ]
+
                 response = None
                 backend_used = active_backend or primary.backend
                 try:
                     response = caption_with_backend(
                         backend_used,
-                        paths,
-                        timestamps,
-                        len(paths),
+                        req_paths,
+                        req_timestamps,
+                        min(8, len(req_paths)),
                         expect_confirmation=is_high_risk_triage,
                         suspected_tags=suspected_tags,
+                        frame_labels=req_labels or None,
                     )
                     if not getattr(response, "summary", "") and not getattr(response, "text", ""):
                         raise RuntimeError("empty caption response")
@@ -1218,22 +1590,95 @@ class ProgressiveIngestionManager:
                             response = None
                     else:
                         response = None
+                if (
+                    response is not None
+                    and is_high_risk_triage
+                    and getattr(response, "confirmed_anomaly", None) is False
+                    and is_strong_triage_signal(triage_risk, max_triage_flag)
+                    and pass2_count < MAX_PASS2_SCENES_PER_VIDEO
+                    and video_path
+                    and os.path.exists(video_path)
+                ):
+                    t_s_raw = float(scene.get("t_start", 0.0))
+                    t_e_raw = float(scene.get("t_end", 0.0))
+                    if (t_e_raw - t_s_raw) <= 25.0:
+                        w0, w1 = t_s_raw, t_e_raw
+                    elif focus_win is not None:
+                        w_mid = 0.5 * (float(focus_win[0]) + float(focus_win[1]))
+                        w0 = max(t_s_raw, w_mid - 4.0)
+                        w1 = min(t_e_raw, w_mid + 4.0)
+                    else:
+                        w_mid = 0.5 * (t_s_raw + t_e_raw)
+                        w0 = max(t_s_raw, w_mid - 4.0)
+                        w1 = min(t_e_raw, w_mid + 4.0)
+                    pass2_dir = Path(settings.KEYFRAMES_DIR) / vid_str / f"_pass2_{scene_id}"
+                    try:
+                        dense_paths, dense_ts = _sample_dense_raw_frames(video_path, w0, w1, 8, pass2_dir)
+                        if len(dense_paths) >= 4:
+                            pass2_count += 1
+                            dense_labels = [f"Dense frame ({ts:.1f}s):" for ts in dense_ts]
+                            p2_resp = caption_with_backend(
+                                backend_used,
+                                dense_paths,
+                                dense_ts,
+                                len(dense_paths),
+                                expect_confirmation=True,
+                                suspected_tags=suspected_tags,
+                                frame_labels=dense_labels,
+                                max_new_tokens_override=384,
+                            )
+                            if (
+                                p2_resp is not None
+                                and (getattr(p2_resp, "summary", "") or getattr(p2_resp, "text", ""))
+                                and getattr(p2_resp, "confirmed_anomaly", None) is True
+                            ):
+                                response = p2_resp
+                                timestamps = dense_ts
+                    except Exception as p2_exc:
+                        logger.warning(f"Pass-2 dense verification failed for scene {scene_id}: {p2_exc}")
+                    finally:
+                        shutil.rmtree(pass2_dir, ignore_errors=True)
+
                 if response is not None:
                     variant_used = get_variant(getattr(response, "vlm_backend", backend_used) or backend_used)
+                    save_resp = response
+                    if is_high_risk_triage and getattr(response, "confirmed_anomaly", None) is False:
+                        save_resp = response.model_copy(update={"action_tags": []})
                     vlm_artifact_store.save_caption(
                         video_id, variant_used, "scene", scene_id,
-                        float(scene.get("t_start", 0.0)), float(scene.get("t_end", 0.0)), timestamps, response,
+                        float(scene.get("t_start", 0.0)), float(scene.get("t_end", 0.0)), timestamps, save_resp,
                         settings.CAPTION_PROMPT_VERSION, artifact_version=job_version,
                     )
                     existing_ids.add(scene_id)
                     if triage is not None and is_high_risk_triage:
+                        from inference_worker.d1_service import ROUTINE_BEHAVIORS
+
                         confirmed = getattr(response, "confirmed_anomaly", None)
                         reason = str(getattr(response, "confirmation_reason", "") or "")
-                        merged_tags = list(getattr(triage, "action_tags", []) or [])
-                        for t in getattr(response, "action_tags", []) or []:
+                        vlm_canonical = {
+                            "physical_altercation": "fighting_or_vandalism",
+                            "weapon_or_threatening": "fighting_or_vandalism",
+                            "altercation_proximity_burst": "fighting_or_vandalism",
+                            "fighting": "fighting_or_vandalism",
+                            "assault": "fighting_or_vandalism",
+                            "robbery": "fighting_or_vandalism",
+                            "vandalism": "fighting_or_vandalism",
+                            "fire": "fire_or_explosion",
+                            "flames": "fire_or_explosion",
+                            "smoke": "fire_or_explosion",
+                            "explosion": "fire_or_explosion",
+                            "arson": "fire_or_explosion",
+                            "fire_smoke_or_explosion": "fire_or_explosion",
+                        }
+                        merged_tags = [
+                            t for t in (getattr(triage, "action_tags", []) or [])
+                            if str(t).strip() and str(t).strip() not in ROUTINE_BEHAVIORS
+                        ]
+                        for t in getattr(save_resp, "action_tags", []) or []:
                             t_str = str(t).strip()
-                            if t_str and t_str not in merged_tags:
-                                merged_tags.append(t_str)
+                            mapped_t = vlm_canonical.get(t_str.lower(), t_str)
+                            if mapped_t and mapped_t not in ROUTINE_BEHAVIORS and mapped_t not in merged_tags:
+                                merged_tags.append(mapped_t)
                         if confirmed is True:
                             vlm_triage_updates[scene_id] = {
                                 "vlm_status": "confirmed",
@@ -1243,13 +1688,25 @@ class ProgressiveIngestionManager:
                                 "action_tags": merged_tags,
                             }
                         elif confirmed is False:
-                            vlm_triage_updates[scene_id] = {
-                                "vlm_status": "refuted",
-                                "vlm_confirmed": False,
-                                "vlm_reason": reason,
-                                "fused_risk_score": min(triage_risk, 0.20),
-                                "action_tags": list(getattr(triage, "action_tags", []) or []),
-                            }
+                            if is_strong_triage_signal(triage_risk, max_triage_flag):
+                                vlm_triage_updates[scene_id] = {
+                                    "vlm_status": "needs_review",
+                                    "vlm_confirmed": False,
+                                    "vlm_reason": reason,
+                                    "fused_risk_score": compute_needs_review_fused_score(triage_risk),
+                                    "action_tags": merged_tags,
+                                }
+                            else:
+                                vlm_triage_updates[scene_id] = {
+                                    "vlm_status": "refuted",
+                                    "vlm_confirmed": False,
+                                    "vlm_reason": reason,
+                                    "fused_risk_score": min(triage_risk, 0.20),
+                                    "action_tags": [
+                                        t for t in (getattr(triage, "action_tags", []) or [])
+                                        if str(t).strip() not in ROUTINE_BEHAVIORS
+                                    ],
+                                }
                         else:
                             vlm_triage_updates[scene_id] = {
                                 "vlm_status": "unverified",
