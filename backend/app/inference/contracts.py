@@ -206,6 +206,7 @@ class D1SceneTriageItem(BaseModel):
     frame_paths: List[str] = Field(default_factory=list)
     kinematic_telemetry: Dict[str, Any] = Field(default_factory=dict)
     kinematic_events: List[Dict[str, Any]] = Field(default_factory=list)
+    roi_box: Optional[List[float]] = None
 
 
 class D1TriageRequest(BaseModel):

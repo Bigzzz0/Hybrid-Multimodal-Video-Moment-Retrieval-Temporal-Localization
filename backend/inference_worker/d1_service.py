@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import gc
+import math
 import os
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from PIL import Image
 
@@ -35,7 +36,7 @@ TRIAGE_QUESTIONS: Dict[str, Dict[str, Any]] = {
             "0: Normal empty or quiet surveillance scene",
             "1: Routine walking, shopping, standing, chatting, or normal vehicle transit",
             "2: Unusual loitering/pacing, running indoors, peering into rooms/counters, or sudden crowding",
-            "3: Suspicious door/locker/shelf tampering, unattended bag drop, shoplifting/rummaging, or evasive hiding",
+            "3: Suspicious door/locker/shelf or parked-vehicle tampering, crouching beside a parked bike/car to remove items, unattended bag drop, pocketing or concealing shop merchandise inside clothes/bags, or evasive hiding",
             "4: Clear emergency: person falling/collapsed, physical fighting/assault, robbery, weapon threat, fire, smoke, explosion, arson, or vandalism",
         ],
     },
@@ -54,11 +55,11 @@ TRIAGE_QUESTIONS: Dict[str, Dict[str, Any]] = {
     },
     "peering_or_tampering": {
         "type": "noul",
-        "instructions": "Is anyone peering through doors or windows, testing door handles, prying locks, or tampering with lockers, shelves, or wall equipment?",
+        "instructions": "Is anyone peering into doors/windows, prying locks, or crouching closely beside and tampering with shelves, lockers, equipment, or parked vehicles/motorcycles?",
     },
     "object_drop_or_theft": {
         "type": "noul",
-        "instructions": "Is anyone leaving an unattended bag or box behind, pocketing or concealing merchandise, rummaging through bags/counters, or carrying away equipment?",
+        "instructions": "Is anyone leaving an unattended bag behind, stealthily pocketing/concealing merchandise inside clothing or bags, reaching behind a counter, or detaching items/bags from a parked vehicle/bike?",
     },
     "evasive_behavior": {
         "type": "noul",
@@ -150,19 +151,52 @@ class D1TriageService:
             pass
 
     @staticmethod
-    def _load_separate_frames(frame_paths: List[str], max_width: int = 448) -> List[Image.Image]:
-        """Open up to 4 separate RGB images resized to <= 448px wide (no 2x2 grid)."""
+    def _validate_roi_box(roi_box: Optional[Sequence[float]]) -> Optional[tuple[float, float, float, float]]:
+        """Validate normalized [x1, y1, x2, y2] ROI bounds in [0.0, 1.0]."""
+        if roi_box is None or len(roi_box) != 4:
+            return None
+        try:
+            x1, y1, x2, y2 = (float(v) for v in roi_box)
+        except (TypeError, ValueError):
+            return None
+        if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+            return None
+        if not (0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0):
+            return None
+        return (x1, y1, x2, y2)
+
+    @staticmethod
+    def _load_separate_frames(
+        frame_paths: List[str],
+        max_width: int = 448,
+        roi_box: Optional[Sequence[float]] = None,
+    ) -> List[Image.Image]:
+        """Open up to 4 separate RGB images (optionally cropped in RAM to roi_box) resized to <= 448px wide."""
         valid = [p for p in frame_paths if p and os.path.exists(p)]
         if len(valid) > 4:
             step = (len(valid) - 1) / 3.0
             valid = [valid[round(i * step)] for i in range(4)]
+        norm_roi = D1TriageService._validate_roi_box(roi_box)
         images: List[Image.Image] = []
         for path in valid[:4]:
             with Image.open(path) as img:
                 rgb = img.convert("RGB")
+                if norm_roi is not None:
+                    w, h = rgb.size
+                    x1, y1, x2, y2 = norm_roi
+                    left = max(0, min(w - 1, int(round(x1 * w))))
+                    top = max(0, min(h - 1, int(round(y1 * h))))
+                    right = max(left + 1, min(w, int(round(x2 * w))))
+                    bottom = max(top + 1, min(h, int(round(y2 * h))))
+                    rgb = rgb.crop((left, top, right, bottom))
                 if rgb.width > max_width:
                     new_h = max(64, int(round(rgb.height * max_width / max(1, rgb.width))))
                     rgb = rgb.resize((max_width, new_h), Image.Resampling.BILINEAR)
+                elif norm_roi is not None and rgb.width < 224:
+                    scale = min(float(max_width) / max(1, rgb.width), 224.0 / max(1, rgb.width))
+                    new_w = max(1, int(round(rgb.width * scale)))
+                    new_h = max(64, int(round(rgb.height * scale)))
+                    rgb = rgb.resize((new_w, new_h), Image.Resampling.BICUBIC)
                 else:
                     rgb = rgb.copy()
                 images.append(rgb)
@@ -303,7 +337,10 @@ class D1TriageService:
 
         valid_entries: List[tuple[Any, List[Image.Image]]] = []
         for scene in request.scenes:
-            imgs = self._load_separate_frames(scene.frame_paths)
+            imgs = self._load_separate_frames(
+                scene.frame_paths,
+                roi_box=getattr(scene, "roi_box", None),
+            )
             if not imgs:
                 results_by_id[scene.scene_id] = D1SceneTriageResult(
                     scene_id=scene.scene_id,

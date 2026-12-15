@@ -1,6 +1,7 @@
+import os
 import numpy as np
 from PIL import Image
-from typing import List, Tuple, Optional
+from typing import List, Tuple, Optional, Sequence
 from app.core.config import settings
 from app.core.logger import logger
 
@@ -17,6 +18,74 @@ def compute_pixel_motion(prev_img: Optional[Image.Image], curr_img: Optional[Ima
     
     diff = np.mean(np.abs(t1 - t2)) / 255.0
     return float(diff)
+
+
+def compute_motion_roi_box(
+    frame_paths: Sequence[str],
+    analysis_max_side: int = 320,
+) -> Optional[list[float]]:
+    """Estimate normalized [x1, y1, x2, y2] ROI around localized foreground motion, or None if calm/wide."""
+    valid = [str(p) for p in (frame_paths or []) if p and os.path.exists(str(p))]
+    if len(valid) < 2:
+        return None
+    if len(valid) > 4:
+        step = (len(valid) - 1) / 3.0
+        valid = [valid[round(i * step)] for i in range(4)]
+
+    arrs: list[np.ndarray] = []
+    target_size: Optional[tuple[int, int]] = None
+    for path in valid:
+        try:
+            with Image.open(path) as img:
+                rgb = img.convert("RGB")
+                if target_size is None:
+                    w0, h0 = rgb.size
+                    longest = max(1, w0, h0)
+                    if longest > analysis_max_side:
+                        scale = float(analysis_max_side) / float(longest)
+                        target_size = (max(32, int(round(w0 * scale))), max(32, int(round(h0 * scale))))
+                    else:
+                        target_size = (max(32, w0), max(32, h0))
+                if rgb.size != target_size:
+                    rgb = rgb.resize(target_size, Image.Resampling.BILINEAR)
+                arrs.append(np.asarray(rgb, dtype=np.float32))
+        except Exception:
+            continue
+
+    if len(arrs) < 2:
+        return None
+
+    h, w = arrs[0].shape[:2]
+    motion = np.zeros((h, w), dtype=np.float32)
+    for i in range(1, len(arrs)):
+        motion += np.mean(np.abs(arrs[i] - arrs[i - 1]), axis=2)
+    motion /= float(len(arrs) - 1)
+
+    # Zero out top/bottom OSD clock & camera banner strips so blinking digits never hijack the ROI.
+    motion[: int(0.12 * h), :] = 0.0
+    motion[int(0.90 * h) :, :] = 0.0
+
+    thr = max(6.0, float(np.percentile(motion, 88)))
+    ys, xs = np.where(motion >= thr)
+    if len(xs) < max(20, int(0.001 * h * w)):
+        return None
+
+    nx1 = float(np.percentile(xs, 5)) / float(w)
+    nx2 = float(np.percentile(xs, 95)) / float(w)
+    ny1 = float(np.percentile(ys, 5)) / float(h)
+    ny2 = float(np.percentile(ys, 95)) / float(h)
+
+    half_w = max(0.225, 0.65 * max(0.01, nx2 - nx1))
+    half_h = max(0.225, 0.65 * max(0.01, ny2 - ny1))
+    cx = 0.5 * (nx1 + nx2)
+    cy = 0.5 * (ny1 + ny2)
+    x1 = max(0.0, cx - half_w)
+    x2 = min(1.0, cx + half_w)
+    y1 = max(0.0, cy - half_h)
+    y2 = min(1.0, cy + half_h)
+    if x2 <= x1 or y2 <= y1 or ((x2 - x1) * (y2 - y1)) >= 0.72:
+        return None
+    return [round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)]
 
 class SSIMKeyframeFilter:
     """Adaptive Structural Similarity Index (SSIM) & Difference Filter for Keyframe Sampling."""

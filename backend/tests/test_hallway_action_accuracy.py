@@ -1486,6 +1486,321 @@ def test_recalibrate_triage_verdicts_script(tmp_path, monkeypatch):
     assert rerun["upgradable_count"] == 0
 
 
+def test_compute_motion_roi_box_osd_isolation_math_and_guards(tmp_path):
+    from PIL import ImageDraw
+    from app.pipeline.keyframe_filter import compute_motion_roi_box
+
+    # < 2 valid frames -> None
+    p0 = tmp_path / "m0.jpg"
+    Image.new("RGB", (320, 240), color=(30, 30, 30)).save(p0)
+    assert compute_motion_roi_box([str(p0)]) is None
+    assert compute_motion_roi_box([str(p0), str(tmp_path / "missing.jpg")]) is None
+
+    # Static frames -> None
+    p1 = tmp_path / "m1.jpg"
+    Image.new("RGB", (320, 240), color=(30, 30, 30)).save(p1)
+    assert compute_motion_roi_box([str(p0), str(p1)]) is None
+
+    # Blinking white OSD clock in top/bottom strip only -> masked out -> None
+    osd0 = tmp_path / "osd0.jpg"
+    osd1 = tmp_path / "osd1.jpg"
+    im_osd0 = Image.new("RGB", (320, 240), color=(25, 25, 25))
+    im_osd1 = Image.new("RGB", (320, 240), color=(25, 25, 25))
+    ImageDraw.Draw(im_osd1).rectangle([200, 4, 315, 22], fill=(255, 255, 255))
+    ImageDraw.Draw(im_osd1).rectangle([5, 220, 120, 236], fill=(255, 255, 255))
+    im_osd0.save(osd0)
+    im_osd1.save(osd1)
+    assert compute_motion_roi_box([str(osd0), str(osd1)]) is None
+
+    # Localized bottom-right corner motion (+ blinking top OSD) -> tight ROI ignoring OSD
+    c0 = tmp_path / "c0.jpg"
+    c1 = tmp_path / "c1.jpg"
+    im_c0 = Image.new("RGB", (320, 240), color=(30, 30, 30))
+    im_c1 = Image.new("RGB", (320, 240), color=(30, 30, 30))
+    ImageDraw.Draw(im_c1).rectangle([200, 4, 315, 22], fill=(255, 255, 255))  # ignored OSD
+    ImageDraw.Draw(im_c1).rectangle([250, 120, 300, 180], fill=(230, 230, 230))  # right-edge thief
+    im_c0.save(c0)
+    im_c1.save(c1)
+    roi = compute_motion_roi_box([str(c0), str(c1)])
+    assert roi is not None
+    x1, y1, x2, y2 = roi
+    assert 0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0
+    assert x1 > 0.45 and x2 > 0.90
+    assert (x2 - x1) * (y2 - y1) < 0.72
+
+    # Wide full-frame motion across all quadrants -> area >= 0.72 guard -> None
+    w0 = tmp_path / "w0.jpg"
+    w1 = tmp_path / "w1.jpg"
+    Image.new("RGB", (640, 480), color=(10, 10, 10)).save(w0)
+    Image.new("RGB", (640, 480), color=(240, 240, 240)).save(w1)
+    assert compute_motion_roi_box([str(w0), str(w1)]) is None
+
+    # Mismatched dimensions & corrupt file skipped safely without crash
+    bad = tmp_path / "corrupt.jpg"
+    bad.write_text("not-an-image", encoding="utf-8")
+    c_big = tmp_path / "c_big.jpg"
+    im_c1.resize((640, 480)).save(c_big)
+    roi_mismatch = compute_motion_roi_box([str(c0), str(bad), str(c_big)])
+    assert roi_mismatch is not None
 
 
+def test_d1_service_roi_crop_validation_upscale_and_prompt_parity(tmp_path):
+    from app.inference.contracts import D1SceneTriageItem, D1TriageRequest
+    from inference_worker.d1_service import D1TriageService, TRIAGE_QUESTIONS
+
+    # vehicle_driving stays clean/positive; tampering/theft prompts include parked vehicles & concealment
+    assert "no person crouching" not in TRIAGE_QUESTIONS["behavior"]["criteria"]["vehicle_driving"].lower()
+    assert "parked" in TRIAGE_QUESTIONS["peering_or_tampering"]["instructions"].lower()
+    assert "conceal" in TRIAGE_QUESTIONS["object_drop_or_theft"]["instructions"].lower()
+
+    fp = tmp_path / "street.jpg"
+    Image.new("RGB", (320, 240), color=(60, 60, 60)).save(fp)
+
+    # Small valid ROI (16% width -> 51px wide, 60% height -> 144px tall) upscales to width=224 preserving aspect
+    crops = D1TriageService._load_separate_frames([str(fp)], max_width=448, roi_box=[0.80, 0.20, 0.96, 0.80])
+    assert len(crops) == 1
+    assert crops[0].width == 224
+    assert crops[0].height > crops[0].width  # aspect preserved (144/51 -> 632px > 224)
+
+    # Wide short sub-pixel-thin ROI stays non-empty and never exceeds max_width
+    thin = D1TriageService._load_separate_frames([str(fp)], max_width=448, roi_box=[0.10, 0.50, 0.90, 0.5001])
+    assert len(thin) == 1
+    assert thin[0].width <= 448 and thin[0].height >= 1
+
+    # Invalid / NaN / out-of-range / inverted roi_box cleanly falls back to full frame
+    for bad_box in ([0.9, 0.2, 0.5, 0.8], [-0.1, 0.2, 0.5, 0.8], [float("nan"), 0.0, 1.0, 1.0], [0.2, 0.8]):
+        fb = D1TriageService._load_separate_frames([str(fp)], max_width=448, roi_box=bad_box)
+        assert fb[0].size == (320, 240)
+
+    # triage_scenes forwards item.roi_box to _load_separate_frames
+    seen_crop_sizes = []
+
+    class RecordingD1Model:
+        def system_one(self, ctx, questions, images):
+            seen_crop_sizes.append(images[0].size)
+            return {"answers": {"risk_score": {"score": 2.0}, "person_present": {"noul": 0.9}}}
+
+    svc = D1TriageService(model=RecordingD1Model())
+    svc.triage_scenes(
+        D1TriageRequest(
+            scenes=[D1SceneTriageItem(scene_id="s1__roi", frame_paths=[str(fp)], roi_box=[0.5, 0.25, 0.9, 0.75])]
+        )
+    )
+    assert seen_crop_sizes == [(224, 210)]
+
+
+def test_run_d1_triage_stage_pass_b_gating_alignment_and_unload(monkeypatch, tmp_path):
+    from PIL import ImageDraw
+    from app.inference import client as client_mod
+    from app.pipeline import ingestion_manager as im_mod
+
+    def make_pair(name, draw_corner=True, t_offset=0.0):
+        frames = []
+        for i in range(6):
+            p = tmp_path / f"{name}_{i}.jpg"
+            im = Image.new("RGB", (320, 240), color=(30, 30, 30))
+            if draw_corner and i in (2, 3):
+                ImageDraw.Draw(im).rectangle([250, 130, 300, 190], fill=(240, 240, 240))
+            im.save(p)
+            frames.append({"id": f"{name}_{i}", "timestamp": round(t_offset + i * 1.8, 2), "frame_path": str(p), "transition_energy": 0.05})
+        return frames
+
+    scenes = [
+        {"id": "sc_high", "t_start": 0.0, "t_end": 5.0},       # Pass A >= 0.38 -> skip Pass B
+        {"id": "sc_calm", "t_start": 6.0, "t_end": 11.0},      # Pass A < 0.15 -> skip Pass B
+        {"id": "sc_nopers", "t_start": 12.0, "t_end": 17.0},   # person_prob < 0.45 -> skip Pass B
+        {"id": "sc_subwin", "t_start": 18.0, "t_end": 38.0},   # > 18s with subwindow winning Pass A -> Pass B aligns
+    ]
+    frames_by_scene = {
+        "sc_high": make_pair("h", True, t_offset=0.0),
+        "sc_calm": make_pair("c", True, t_offset=6.0),
+        "sc_nopers": make_pair("n", True, t_offset=12.0),
+        "sc_subwin": make_pair("sw", True, t_offset=18.0),
+    }
+
+    batch_calls = []
+    unload_calls = []
+
+    def fake_d1_triage(req):
+        batch_calls.append([(it.scene_id, it.roi_box, req.release_after) for it in req.scenes])
+        results = []
+        for it in req.scenes:
+            if it.scene_id == "sc_high":
+                res = D1SceneTriageResult(scene_id=it.scene_id, d1_risk_score=0.65, fused_risk_score=0.65, person_prob=0.95)
+            elif it.scene_id == "sc_calm":
+                res = D1SceneTriageResult(scene_id=it.scene_id, d1_risk_score=0.08, fused_risk_score=0.08, person_prob=0.95)
+            elif it.scene_id == "sc_nopers":
+                res = D1SceneTriageResult(scene_id=it.scene_id, d1_risk_score=0.25, fused_risk_score=0.25, person_prob=0.20)
+            elif it.scene_id == "sc_subwin__win_0":
+                res = D1SceneTriageResult(scene_id=it.scene_id, d1_risk_score=0.27, fused_risk_score=0.27, person_prob=0.92)
+            elif it.scene_id == "sc_subwin__roi":
+                res = D1SceneTriageResult(
+                    scene_id=it.scene_id,
+                    d1_risk_score=0.45,
+                    fused_risk_score=0.46,
+                    person_prob=0.95,
+                    flags={"peering_or_tampering": 0.54},
+                    action_tags=["peering_or_tampering"],
+                    caption_priority="high_risk",
+                )
+            else:
+                res = D1SceneTriageResult(scene_id=it.scene_id, d1_risk_score=0.18, fused_risk_score=0.18, person_prob=0.90)
+            results.append(res)
+        return D1TriageResponse(results=results)
+
+    monkeypatch.setattr(settings, "D1_RISK_THRESHOLD", 0.38)
+    monkeypatch.setattr(client_mod.inference_client, "d1_triage_scenes", fake_d1_triage)
+    monkeypatch.setattr(client_mod.inference_client, "d1_unload", lambda: unload_calls.append(1))
+    monkeypatch.setattr(ProgressiveIngestionManager, "_persist_d1_triage_v2", lambda self, vid, rows: None)
+
+    mgr = ProgressiveIngestionManager()
+    out = mgr._run_d1_triage_stage(
+        "vid_roi",
+        scenes,
+        lambda sid: ([r["frame_path"] for r in frames_by_scene[sid]], [r["timestamp"] for r in frames_by_scene[sid]]),
+        kinematics_by_scene={"sc_subwin": {"summary": {"tracked_actors": 1.0}, "events": []}},
+        frames_by_scene=frames_by_scene,
+    )
+
+    # Pass A must send release_after=False; Pass B runs ONLY on sc_subwin__roi with release_after=True
+    assert len(batch_calls) == 2
+    assert all(rel is False for _, _, rel in batch_calls[0])
+    assert len(batch_calls[1]) == 1
+    roi_sid, roi_box, roi_rel = batch_calls[1][0]
+    assert roi_sid == "sc_subwin__roi"
+    assert roi_box is not None
+    assert roi_rel is True
+    assert len(unload_calls) == 1
+
+    # Winner adopted while preserving Pass A's winning sub-window in _d1_focus_windows
+    assert out["sc_subwin"].fused_risk_score == pytest.approx(0.46)
+    assert "sc_subwin" in mgr._d1_focus_windows["vid_roi"]
+
+    # When 0 Pass B candidates produce a non-None ROI (static frames), d1_unload() still executes
+    unload_calls.clear()
+    static_frames = {"sc_subwin": make_pair("st", False)}
+    mgr._run_d1_triage_stage(
+        "vid_static",
+        [{"id": "sc_subwin", "t_start": 0.0, "t_end": 5.0}],
+        lambda sid: ([r["frame_path"] for r in static_frames[sid]], [0.0, 1.0, 2.0, 3.0]),
+        frames_by_scene=static_frames,
+    )
+    assert len(unload_calls) == 1
+
+
+def test_pass2_dense_labels_do_not_inject_before_scene_note(monkeypatch, tmp_path):
+    from app.inference import client as client_mod
+    from app.pipeline import ingestion_manager as im_mod
+    from app.retrieval import vlm_artifacts as va_mod
+
+    fp = tmp_path / "f0.jpg"
+    Image.new("RGB", (320, 240), color=(40, 40, 40)).save(fp)
+    video_file = tmp_path / "clip.mp4"
+    video_file.write_bytes(b"stub")
+
+    class FakeTable:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def search(self):
+            return self
+
+        def where(self, expr):
+            return self
+
+        def limit(self, n):
+            return self
+
+        def to_list(self):
+            return list(self.rows)
+
+        def delete(self, expr):
+            return None
+
+        def add(self, rows):
+            return None
+
+    tables = {
+        "scenes_v2": FakeTable([{"id": "sc1", "video_id": "v_p2", "t_start": 0.0, "t_end": 10.0, "kinematics_json": "{}"}]),
+        "video_frames_v2": FakeTable([
+            {"id": "f0", "video_id": "v_p2", "scene_id": "sc1", "timestamp": 0.0, "frame_path": str(fp)},
+            {"id": "f1", "video_id": "v_p2", "scene_id": "sc1", "timestamp": 5.0, "frame_path": str(fp)},
+        ]),
+        "d1_triage_v2": FakeTable([]),
+        "d1_triage_v1": FakeTable([]),
+        "videos": FakeTable([{"id": "v_p2", "filepath": str(video_file)}]),
+    }
+    monkeypatch.setattr(im_mod.db_manager, "get_table", lambda name: tables[name])
+    monkeypatch.setattr(settings, "KEYFRAMES_DIR", tmp_path)
+    monkeypatch.setattr(settings, "INFERENCE_WORKER_ENABLED", True)
+    monkeypatch.setattr(settings, "ENABLE_D1_TRIAGE", True)
+    monkeypatch.setattr(settings, "D1_SELECTIVE_CAPTION_ONLY", True)
+    monkeypatch.setattr(settings, "D1_RISK_THRESHOLD", 0.38)
+    monkeypatch.setattr(client_mod.inference_client, "health", lambda: {"status": "healthy"})
+    monkeypatch.setattr(client_mod.inference_client, "d1_unload", lambda: None)
+    monkeypatch.setattr(client_mod.inference_client, "vlm_unload", lambda backend: None)
+    monkeypatch.setattr(
+        client_mod.inference_client,
+        "d1_triage_scenes",
+        lambda req: D1TriageResponse(results=[
+            D1SceneTriageResult(
+                scene_id=req.scenes[0].scene_id,
+                d1_risk_score=0.55,
+                fused_risk_score=0.55,
+                person_prob=0.95,
+                flags={"peering_or_tampering": 0.55},
+                action_tags=["peering_or_tampering"],
+                caption_priority="high_risk",
+            )
+        ]),
+    )
+    # Mock cv2.VideoCapture so Pass-2 decodes dense frames without needing real MP4 encoding
+    import cv2
+
+    class FakeCap:
+        def isOpened(self):
+            return True
+
+        def get(self, prop):
+            return 30.0 if prop == cv2.CAP_PROP_FPS else 300.0
+
+        def set(self, prop, val):
+            return True
+
+        def read(self):
+            return True, np.zeros((240, 320, 3), dtype=np.uint8)
+
+        def release(self):
+            return None
+
+    monkeypatch.setattr(cv2, "VideoCapture", lambda p: FakeCap())
+    monkeypatch.setattr(cv2, "imwrite", lambda p, frame, params=None: Image.new("RGB", (320, 240)).save(p) or True)
+
+    prompts_seen = []
+
+    def fake_vlm_caption(req, timeout_sec=240.0):
+        prompts_seen.append((list(req.frame_labels), req.prompt))
+        confirmed = len(prompts_seen) == 2
+        return CaptionResponse(
+            summary="Person crouches beside parked scooter.",
+            json_valid=True,
+            status="generated",
+            vlm_backend=req.vlm_backend,
+            confirmed_anomaly=confirmed,
+            action_tags=["peering_or_tampering"] if confirmed else [],
+            confirmation_reason="Confirmed" if confirmed else "Unclear",
+        )
+
+    monkeypatch.setattr(client_mod.inference_client, "vlm_caption", fake_vlm_caption)
+    monkeypatch.setattr(va_mod.vlm_artifact_store, "metadata", lambda *a, **kw: None)
+    monkeypatch.setattr(va_mod.vlm_artifact_store, "caption_rows", lambda *a, **kw: [])
+    monkeypatch.setattr(va_mod.vlm_artifact_store, "set_metadata", lambda *a, **kw: None)
+    monkeypatch.setattr(va_mod.vlm_artifact_store, "save_caption", lambda *a, **kw: None)
+
+    ProgressiveIngestionManager().process_video_primary_captions("v_p2")
+    assert len(prompts_seen) == 2
+    pass2_labels, pass2_prompt = prompts_seen[1]
+    assert all(lbl.startswith("Dense frame") for lbl in pass2_labels)
+    assert "Frames labeled 'Before scene'" not in pass2_prompt
+    assert "parked motorcycle" in pass2_prompt
 

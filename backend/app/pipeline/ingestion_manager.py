@@ -12,7 +12,7 @@ from app.core.logger import logger
 from app.db.connection import db_manager
 from app.pipeline.video_decoder import GPUVideoDecoder
 from app.pipeline.scene_detector import AdaptiveSceneDetector
-from app.pipeline.keyframe_filter import SSIMKeyframeFilter, compute_pixel_motion
+from app.pipeline.keyframe_filter import SSIMKeyframeFilter, compute_motion_roi_box, compute_pixel_motion
 from app.pipeline.visual_encoder import SigLIP2VisualEncoder
 from app.pipeline.dense_captioner import QwenVLDenseCaptioner
 from app.retrieval.grounding import grounding_orchestrator
@@ -759,6 +759,11 @@ class ProgressiveIngestionManager:
         frames_map = frames_by_scene or {}
         triage_items = []
         subwindow_meta: Dict[str, tuple[str, float, float]] = {}
+        scene_by_id: Dict[str, dict] = {}
+        scene_rows_by_id: Dict[str, list[dict[str, Any]]] = {}
+        telemetry_by_id: Dict[str, Dict[str, Any]] = {}
+        kin_events_by_id: Dict[str, list[dict[str, Any]]] = {}
+        subwindow_rows_by_id: Dict[str, list[dict[str, Any]]] = {}
 
         for scene in scenes:
             sid = str(scene.get("id"))
@@ -768,6 +773,9 @@ class ProgressiveIngestionManager:
             scene_kin = kin_map.get(sid) or {}
             kin_events = list(scene_kin.get("events") or [])
             telemetry = dict(scene_kin.get("summary") or {})
+            scene_by_id[sid] = scene
+            telemetry_by_id[sid] = telemetry
+            kin_events_by_id[sid] = kin_events
 
             paths, _ = choose_frames_fn(sid)
             if paths:
@@ -786,6 +794,7 @@ class ProgressiveIngestionManager:
                 frames_map.get(sid) or [],
                 key=lambda r: float(r.get("timestamp", 0.0)),
             )
+            scene_rows_by_id[sid] = scene_rows
             tracked_actors = float(telemetry.get("tracked_actors", 0.0) or 0.0)
             max_intra_motion = max(
                 (float(r.get("transition_energy", 0.0) or 0.0) for r in scene_rows),
@@ -848,52 +857,132 @@ class ProgressiveIngestionManager:
                         )
                     )
                     subwindow_meta[w_id] = (sid, w_start, w_end)
+                    subwindow_rows_by_id[w_id] = w_rows
         if not triage_items:
             return {}
 
-        triage_results = []
+        threshold = float(getattr(settings, "D1_RISK_THRESHOLD", 0.38))
         batch_size = 6
+        triage_results = []
+        by_scene: Dict[str, Any] = {}
+        focus_windows: Dict[str, tuple[float, float]] = {}
         try:
             for start_idx in range(0, len(triage_items), batch_size):
                 batch = triage_items[start_idx : start_idx + batch_size]
-                is_last = (start_idx + batch_size) >= len(triage_items)
                 resp = inference_client.d1_triage_scenes(
-                    D1TriageRequest(scenes=batch, release_after=is_last)
+                    D1TriageRequest(scenes=batch, release_after=False)
                 )
                 triage_results.extend(resp.results)
+
+            raw_by_id = {r.scene_id: r for r in triage_results}
+            windows_by_parent: Dict[str, list[str]] = {}
+            for w_id, (parent_sid, _, _) in subwindow_meta.items():
+                windows_by_parent.setdefault(parent_sid, []).append(w_id)
+
+            win_choice_by_scene: Dict[str, str] = {}
+            for scene in scenes:
+                sid = str(scene.get("id"))
+                cands = []
+                if sid in raw_by_id:
+                    cands.append((sid, raw_by_id[sid]))
+                for w_id in windows_by_parent.get(sid, []):
+                    if w_id in raw_by_id:
+                        cands.append((w_id, raw_by_id[w_id]))
+                if not cands:
+                    continue
+                win_id, best_res = max(
+                    cands,
+                    key=lambda pair: float(getattr(pair[1], "fused_risk_score", 0.0) or 0.0),
+                )
+                win_choice_by_scene[sid] = win_id
+                if win_id != sid and win_id in subwindow_meta:
+                    _, fw_t0, fw_t1 = subwindow_meta[win_id]
+                    focus_windows[sid] = (fw_t0, fw_t1)
+                    by_scene[sid] = best_res.model_copy(update={"scene_id": sid})
+                else:
+                    by_scene[sid] = best_res
+
+            # Pass B (Gated Motion-ROI): inspect subtle borderline scenes missed in full-FOV Pass A.
+            max_roi_scenes = 12
+            borderline: list[tuple[float, str]] = []
+            for sid, best_res in by_scene.items():
+                fused = float(getattr(best_res, "fused_risk_score", 0.0) or 0.0)
+                person_prob = float(getattr(best_res, "person_prob", 0.0) or 0.0)
+                max_flag = max((float(v) for v in (getattr(best_res, "flags", None) or {}).values()), default=0.0)
+                if fused >= threshold or person_prob < 0.45:
+                    continue
+                if fused < 0.15 and max_flag < 0.15:
+                    continue
+                win_id = win_choice_by_scene.get(sid, sid)
+                sc = scene_by_id[sid]
+                sc_dur = max(0.0, float(sc.get("t_end", 0.0)) - float(sc.get("t_start", 0.0)))
+                use_subwindow = win_id != sid and win_id in subwindow_rows_by_id and sc_dur > 18.0
+                cand_rows = subwindow_rows_by_id.get(win_id) if use_subwindow else scene_rows_by_id.get(sid, [])
+                if len(cand_rows or []) < 3:
+                    continue
+                borderline.append((fused, sid))
+
+            borderline.sort(key=lambda pair: pair[0], reverse=True)
+            pass_b_items = []
+            for _, sid in borderline[:max_roi_scenes]:
+                win_id = win_choice_by_scene.get(sid, sid)
+                sc = scene_by_id[sid]
+                sc_dur = max(0.0, float(sc.get("t_end", 0.0)) - float(sc.get("t_start", 0.0)))
+                use_subwindow = win_id != sid and win_id in subwindow_meta and sc_dur > 18.0
+                cand_rows = subwindow_rows_by_id.get(win_id) if use_subwindow else scene_rows_by_id.get(sid, [])
+                cand_paths = [str(r.get("frame_path") or "") for r in cand_rows if r.get("frame_path")]
+                roi_box = compute_motion_roi_box(cand_paths)
+                if roi_box is None:
+                    continue
+                if use_subwindow:
+                    _, w_t0, w_t1 = subwindow_meta[win_id]
+                    picks = np.linspace(0, len(cand_paths) - 1, min(4, len(cand_paths))).round().astype(int).tolist()
+                    item_paths = [cand_paths[idx] for idx in picks]
+                    item_kin = [
+                        ev for ev in kin_events_by_id.get(sid, [])
+                        if float(ev.get("t_end", 0.0)) >= w_t0 and float(ev.get("t_start", 0.0)) <= w_t1
+                    ]
+                else:
+                    w_t0 = float(sc.get("t_start", 0.0))
+                    w_t1 = float(sc.get("t_end", 0.0))
+                    item_paths = cand_paths
+                    item_kin = kin_events_by_id.get(sid, [])
+                pass_b_items.append(
+                    D1SceneTriageItem(
+                        scene_id=f"{sid}__roi",
+                        t_start=w_t0,
+                        t_end=w_t1,
+                        frame_paths=item_paths,
+                        kinematic_telemetry=telemetry_by_id.get(sid, {}),
+                        kinematic_events=item_kin,
+                        roi_box=roi_box,
+                    )
+                )
+
+            if pass_b_items:
+                roi_results = []
+                for start_idx in range(0, len(pass_b_items), batch_size):
+                    batch = pass_b_items[start_idx : start_idx + batch_size]
+                    is_last = (start_idx + batch_size) >= len(pass_b_items)
+                    resp = inference_client.d1_triage_scenes(
+                        D1TriageRequest(scenes=batch, release_after=is_last)
+                    )
+                    roi_results.extend(resp.results)
+                for roi_res in roi_results:
+                    raw_sid = str(getattr(roi_res, "scene_id", ""))
+                    if not raw_sid.endswith("__roi"):
+                        continue
+                    parent_sid = raw_sid[: -len("__roi")]
+                    cur_res = by_scene.get(parent_sid)
+                    if cur_res is None:
+                        continue
+                    if float(getattr(roi_res, "fused_risk_score", 0.0) or 0.0) > float(getattr(cur_res, "fused_risk_score", 0.0) or 0.0):
+                        by_scene[parent_sid] = roi_res.model_copy(update={"scene_id": parent_sid})
         finally:
             try:
                 inference_client.d1_unload()
             except Exception:
                 pass
-
-        raw_by_id = {r.scene_id: r for r in triage_results}
-        windows_by_parent: Dict[str, list[str]] = {}
-        for w_id, (parent_sid, _, _) in subwindow_meta.items():
-            windows_by_parent.setdefault(parent_sid, []).append(w_id)
-
-        focus_windows: Dict[str, tuple[float, float]] = {}
-        by_scene: Dict[str, Any] = {}
-        for scene in scenes:
-            sid = str(scene.get("id"))
-            cands = []
-            if sid in raw_by_id:
-                cands.append((sid, raw_by_id[sid]))
-            for w_id in windows_by_parent.get(sid, []):
-                if w_id in raw_by_id:
-                    cands.append((w_id, raw_by_id[w_id]))
-            if not cands:
-                continue
-            win_id, best_res = max(
-                cands,
-                key=lambda pair: float(getattr(pair[1], "fused_risk_score", 0.0) or 0.0),
-            )
-            if win_id != sid and win_id in subwindow_meta:
-                _, fw_t0, fw_t1 = subwindow_meta[win_id]
-                focus_windows[sid] = (fw_t0, fw_t1)
-                by_scene[sid] = best_res.model_copy(update={"scene_id": sid})
-            else:
-                by_scene[sid] = best_res
 
         if not hasattr(self, "_d1_focus_windows") or not isinstance(self._d1_focus_windows, dict):
             self._d1_focus_windows = {}
@@ -1241,6 +1330,7 @@ class ProgressiveIngestionManager:
             if tag_set & {"object_drop_or_theft", "unattended_bag_drop", "peering_or_tampering"}:
                 hints.append(
                     "Check carefully for concealing items or merchandise inside clothing or bags, snatching property, "
+                    "crouching closely to tamper with or detach parts from a parked motorcycle, bicycle, or car (even if passing items to an accomplice), "
                     "prying/forcing locks, or leaving an unattended bag/box behind while walking away (distinguish from routine browsing or carrying belongings)."
                 )
             if tag_set & {"fire_or_explosion", "fire_smoke_or_explosion"}:
@@ -1326,7 +1416,7 @@ class ProgressiveIngestionManager:
                 tags_hint = ", ".join(suspected_tags or []) or "general_anomaly"
                 pre_note = (
                     " Frames labeled 'Before scene' show earlier context only; describe summary strictly for 'Current scene' frames."
-                    if frame_labels
+                    if any(str(lbl).startswith("Before scene") for lbl in (frame_labels or []))
                     else ""
                 )
                 targeted_note = _build_targeted_guidance(suspected_tags)
