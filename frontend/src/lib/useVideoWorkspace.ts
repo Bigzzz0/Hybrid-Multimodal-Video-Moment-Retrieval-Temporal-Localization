@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiClient } from "./api";
-import { clearAlertReviews } from "./hallwayLabels";
 import type { CaptionStatus, VideoKeyframeItem, VideoMetadata } from "./types";
 
 const ACTIVE_VIDEO_STORAGE_KEY = "vmr_active_video_id";
@@ -46,6 +45,7 @@ export interface SelectVideoOptions {
 
 export interface UseVideoWorkspaceOptions {
   onVideoChanged?: (video: VideoMetadata | null, options?: SelectVideoOptions) => void;
+  onVideoDeleted?: (videoId: string) => void;
 }
 
 export function useVideoWorkspace(options?: UseVideoWorkspaceOptions) {
@@ -65,6 +65,8 @@ export function useVideoWorkspace(options?: UseVideoWorkspaceOptions) {
   selectedVideoRef.current = selectedVideo;
   const onVideoChangedRef = useRef(options?.onVideoChanged);
   onVideoChangedRef.current = options?.onVideoChanged;
+  const onVideoDeletedRef = useRef(options?.onVideoDeleted);
+  onVideoDeletedRef.current = options?.onVideoDeleted;
 
   const selectVideo = useCallback((video: VideoMetadata | null, selectOptions?: SelectVideoOptions) => {
     setSelectedVideoState(video);
@@ -175,7 +177,7 @@ export function useVideoWorkspace(options?: UseVideoWorkspaceOptions) {
     setDeleteError(null);
     try {
       await apiClient.deleteVideo(target.id);
-      clearAlertReviews(target.id);
+      onVideoDeletedRef.current?.(target.id);
       setShowDeleteConfirm(false);
       setVideoToDelete(null);
 

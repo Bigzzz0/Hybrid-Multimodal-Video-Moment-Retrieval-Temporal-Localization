@@ -12,11 +12,13 @@ import {
 } from "lucide-react";
 import type {
   AlertReviewEntry,
+  AlertScope,
   TriageAlertItem,
   VideoKeyframeItem,
 } from "@/lib/types";
 import { apiClient } from "@/lib/api";
 import {
+  alertKey,
   FILTERABLE_ANOMALY_TAGS,
   findNearestKeyframeUrl,
   getAlertFocusInterval,
@@ -28,7 +30,9 @@ interface AnomalyAlertsSidebarProps {
   alerts: TriageAlertItem[];
   totalTriaged: number;
   riskThreshold: number;
-  selectedSceneId: string | null;
+  scope?: AlertScope;
+  activeVideoId?: string | null;
+  selectedAlertKey: string | null;
   keyframes: VideoKeyframeItem[];
   reviews: Record<string, AlertReviewEntry>;
   isLoading: boolean;
@@ -39,6 +43,8 @@ interface AnomalyAlertsSidebarProps {
   onToggleConfirmedOnly: (val: boolean) => void;
   showRefuted: boolean;
   onToggleShowRefuted: (val: boolean) => void;
+  pendingOnly: boolean;
+  onTogglePendingOnly: (val: boolean) => void;
   activeTag: string;
   onSelectTag: (tag: string) => void;
   tagCounts: Record<string, number>;
@@ -56,7 +62,9 @@ export const AnomalyAlertsSidebar: React.FC<AnomalyAlertsSidebarProps> = ({
   alerts,
   totalTriaged,
   riskThreshold,
-  selectedSceneId,
+  scope = "video",
+  activeVideoId = null,
+  selectedAlertKey,
   keyframes,
   reviews,
   isLoading,
@@ -67,6 +75,8 @@ export const AnomalyAlertsSidebar: React.FC<AnomalyAlertsSidebarProps> = ({
   onToggleConfirmedOnly,
   showRefuted,
   onToggleShowRefuted,
+  pendingOnly,
+  onTogglePendingOnly,
   activeTag,
   onSelectTag,
   tagCounts,
@@ -134,6 +144,19 @@ export const AnomalyAlertsSidebar: React.FC<AnomalyAlertsSidebarProps> = ({
             }`}
           >
             {isTh ? "แสดงเคสที่ VLM ปฏิเสธ" : "Show VLM Refuted"}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onTogglePendingOnly(!pendingOnly)}
+            aria-pressed={pendingOnly}
+            className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
+              pendingOnly
+                ? "border-amber-500/50 bg-amber-500/15 text-amber-700 dark:text-amber-300 font-semibold"
+                : "border-[var(--line)] bg-[var(--bg)] text-[var(--text-muted)] hover:text-[var(--text)]"
+            }`}
+          >
+            {isTh ? "ยังไม่ตรวจ" : "Pending Only"}
           </button>
         </div>
 
@@ -223,10 +246,14 @@ export const AnomalyAlertsSidebar: React.FC<AnomalyAlertsSidebarProps> = ({
           </div>
         ) : (
           alerts.map((alert) => {
-            const isSelected = alert.scene_id === selectedSceneId;
+            const key = alertKey(alert, activeVideoId);
+            const isSelected = key === selectedAlertKey;
             const [focusStart, focusEnd] = getAlertFocusInterval(alert);
             const focusMid = (focusStart + focusEnd) / 2;
-            const rawThumb = findNearestKeyframeUrl(keyframes, focusMid);
+            const isSameCamera = !alert.video_id || alert.video_id === activeVideoId;
+            const rawThumb = isSameCamera
+              ? findNearestKeyframeUrl(keyframes, focusMid) || alert.thumbnail_url || null
+              : alert.thumbnail_url || null;
             const thumbSrc = rawThumb
               ? rawThumb.startsWith("/api/v1/")
                 ? apiClient.getDownloadUrl(rawThumb)
@@ -239,11 +266,11 @@ export const AnomalyAlertsSidebar: React.FC<AnomalyAlertsSidebarProps> = ({
               alert.action_tags && alert.action_tags.length > 0
                 ? alert.action_tags
                 : [alert.behavior_label];
-            const review = reviews[alert.scene_id];
+            const review = reviews[key] || alert.review || undefined;
 
             return (
               <button
-                key={alert.scene_id}
+                key={key}
                 type="button"
                 onClick={() => onSelectAlert(alert)}
                 className={`w-full text-left app-panel rounded-2xl border p-3 transition-all cursor-pointer flex flex-col gap-2 ${
@@ -252,6 +279,13 @@ export const AnomalyAlertsSidebar: React.FC<AnomalyAlertsSidebarProps> = ({
                     : "border-[var(--line)] hover:border-[var(--accent)]/60 hover:shadow-sm"
                 }`}
               >
+                {scope === "all" && alert.video_filename && (
+                  <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--text-muted)]">
+                    <span className="truncate font-mono font-semibold text-[var(--accent)]">
+                      {alert.video_filename}
+                    </span>
+                  </div>
+                )}
                 <div className="flex items-start gap-2.5">
                   {/* Nearest Keyframe Thumbnail */}
                   <div className="relative w-24 h-16 rounded-xl overflow-hidden bg-black/85 flex-shrink-0 border border-[var(--line)]">
@@ -288,6 +322,8 @@ export const AnomalyAlertsSidebar: React.FC<AnomalyAlertsSidebarProps> = ({
                         className={`font-mono text-xs font-bold px-1.5 py-0.5 rounded-md ${
                           alert.vlm_status === "refuted"
                             ? "bg-slate-500/15 text-[var(--text-muted)]"
+                            : alert.vlm_status === "needs_review"
+                            ? "bg-amber-500/20 text-amber-700 dark:text-amber-300"
                             : isHigh
                             ? "bg-rose-500/15 text-rose-600 dark:text-rose-300"
                             : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"

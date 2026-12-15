@@ -351,8 +351,11 @@ export function buildRiskHeatmap(
         if (floorRisk > heatmap[i]) heatmap[i] = floorRisk;
       }
       if (kinEvents.length > 0) {
+        const isNeedsReview = alert.vlm_status === "needs_review";
         for (const ev of kinEvents) {
-          const evBoost = Math.min(1, Math.max(baseRisk, Number(ev.confidence || 0)));
+          const evBoost = isNeedsReview
+            ? baseRisk
+            : Math.min(1, Math.max(baseRisk, Number(ev.confidence || 0)));
           const evStart = Math.max(0, Math.floor(ev.t_start / binSize));
           const evEnd = Math.min(binCount - 1, Math.floor(ev.t_end / binSize));
           for (let i = evStart; i <= evEnd; i++) {
@@ -420,48 +423,9 @@ export function getAlertFocusInterval(alert: TriageAlertItem): [number, number] 
   return [alert.t_start, alert.t_end];
 }
 
-// Lightweight client-side operator review persistence (zero backend sidecar / locking risk)
-const REVIEW_STORAGE_KEY = "vmr_alert_reviews_v1";
-
-export function loadAlertReviews(videoId: string): Record<string, AlertReviewEntry> {
-  if (typeof window === "undefined" || !videoId) return {};
-  try {
-    const raw = window.localStorage.getItem(REVIEW_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, Record<string, AlertReviewEntry>>;
-    return parsed?.[videoId] || {};
-  } catch {
-    return {};
-  }
-}
-
-export function saveAlertReview(
-  videoId: string,
-  sceneId: string,
-  entry: AlertReviewEntry
-): Record<string, AlertReviewEntry> {
-  if (typeof window === "undefined" || !videoId || !sceneId) return {};
-  try {
-    const raw = window.localStorage.getItem(REVIEW_STORAGE_KEY);
-    const parsed = (raw ? JSON.parse(raw) : {}) as Record<string, Record<string, AlertReviewEntry>>;
-    const videoReviews = { ...(parsed[videoId] || {}), [sceneId]: entry };
-    parsed[videoId] = videoReviews;
-    window.localStorage.setItem(REVIEW_STORAGE_KEY, JSON.stringify(parsed));
-    return videoReviews;
-  } catch {
-    return {};
-  }
-}
-
-export function clearAlertReviews(videoId: string): void {
-  if (typeof window === "undefined" || !videoId) return;
-  try {
-    const raw = window.localStorage.getItem(REVIEW_STORAGE_KEY);
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as Record<string, Record<string, AlertReviewEntry>>;
-    if (parsed && videoId in parsed) {
-      delete parsed[videoId];
-      window.localStorage.setItem(REVIEW_STORAGE_KEY, JSON.stringify(parsed));
-    }
-  } catch {}
+export function alertKey(
+  alert: Pick<TriageAlertItem, "scene_id" | "video_id">,
+  fallbackVideoId?: string | null
+): string {
+  return `${alert.video_id || fallbackVideoId || ""}:${alert.scene_id}`;
 }

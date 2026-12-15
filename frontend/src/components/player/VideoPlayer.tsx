@@ -82,6 +82,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const lastTrackRef = useRef<string | null>(null);
   const pendingSeekRef = useRef<number | null>(null);
   const prevStreamUrlRef = useRef<string>(streamUrl);
+  const isLoadingSourceRef = useRef<boolean>(false);
 
   // Grounding track sync
   useEffect(() => {
@@ -127,7 +128,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (seekTime === null || seekTime === undefined || !videoRef.current) return;
     const videoEl = videoRef.current;
     const isSourceChanging = prevStreamUrlRef.current !== streamUrl;
-    if (isSourceChanging || (typeof videoEl.readyState === "number" && videoEl.readyState === 0)) {
+    if (isSourceChanging || isLoadingSourceRef.current || (typeof videoEl.readyState === "number" && videoEl.readyState === 0)) {
       pendingSeekRef.current = seekTime;
       setCurrentTime(seekTime);
       return;
@@ -135,7 +136,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     pendingSeekRef.current = null;
     videoEl.currentTime = seekTime;
     setCurrentTime(seekTime);
-    Promise.resolve(videoEl.play?.()).catch(() => {});
+    Promise.resolve(videoEl.play?.()).catch(() => { });
     setIsPlaying(true);
   }, [seekTime, seekSeq, streamUrl]);
 
@@ -143,6 +144,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   useEffect(() => {
     if (prevStreamUrlRef.current === streamUrl) return;
     prevStreamUrlRef.current = streamUrl;
+    isLoadingSourceRef.current = true;
     setIsLoopActive(false);
     setGroundingArtifact(null);
     lastTrackRef.current = null;
@@ -153,12 +155,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   }, [streamUrl, seekTime]);
 
   const handleLoadedMetadata = () => {
+    isLoadingSourceRef.current = false;
+    if (videoRef.current) {
+      videoRef.current.playbackRate = playbackSpeed;
+    }
     if (pendingSeekRef.current === null || !videoRef.current) return;
     const target = pendingSeekRef.current;
     pendingSeekRef.current = null;
     videoRef.current.currentTime = target;
     setCurrentTime(target);
-    Promise.resolve(videoRef.current.play?.()).catch(() => {});
+    Promise.resolve(videoRef.current.play?.()).catch(() => { });
     setIsPlaying(true);
   };
 
@@ -191,7 +197,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       if (curr >= te - 0.06 || curr < ts - 0.2) {
         videoRef.current.currentTime = ts;
         if (!isPlaying) {
-          videoRef.current.play().catch(() => {});
+          videoRef.current.play().catch(() => { });
           setIsPlaying(true);
         }
       }
@@ -278,11 +284,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           <button
             type="button"
             onClick={() => setShowHeatmap(!showHeatmap)}
-            className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all ${
-              showHeatmap
-                ? "bg-[var(--line)]/50 border-[var(--accent)] text-[var(--accent)]"
-                : "border-[var(--line)] text-[var(--muted)] hover:text-[var(--text)]"
-            }`}
+            className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all ${showHeatmap
+              ? "bg-[var(--line)]/50 border-[var(--accent)] text-[var(--accent)]"
+              : "border-[var(--line)] text-[var(--muted)] hover:text-[var(--text)]"
+              }`}
           >
             {t("player.heatmap")}
           </button>
@@ -294,11 +299,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 key={rate}
                 type="button"
                 onClick={() => setPlaybackSpeed(rate)}
-                className={`px-2.5 py-1 rounded-lg font-bold transition-all ${
-                  playbackSpeed === rate
-                    ? "bg-[var(--panel)] text-[var(--text)] shadow-sm"
-                    : "text-[var(--muted)] hover:text-[var(--text)]"
-                }`}
+                className={`px-2.5 py-1 rounded-lg font-bold transition-all ${playbackSpeed === rate
+                  ? "bg-[var(--panel)] text-[var(--text)] shadow-sm"
+                  : "text-[var(--muted)] hover:text-[var(--text)]"
+                  }`}
               >
                 {rate}x
               </button>
@@ -430,11 +434,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             <button
               type="button"
               onClick={() => setIsLoopActive(!isLoopActive)}
-              className={`px-2 py-1 rounded-xl text-xs font-mono font-semibold flex items-center gap-1 border transition-all ${
-                isLoopActive
-                  ? "bg-[var(--accent)] text-white border-[var(--accent)] shadow-sm"
-                  : "border-[var(--line)] text-[var(--muted)] hover:text-[var(--text)]"
-              }`}
+              className={`px-2 py-1 rounded-xl text-xs font-mono font-semibold flex items-center gap-1 border transition-all ${isLoopActive
+                ? "bg-[var(--accent)] text-white border-[var(--accent)] shadow-sm"
+                : "border-[var(--line)] text-[var(--muted)] hover:text-[var(--text)]"
+                }`}
               title={t("player.loop")}
             >
               <Repeat className="w-3 h-3" />

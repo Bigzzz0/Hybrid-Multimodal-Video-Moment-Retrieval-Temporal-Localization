@@ -259,7 +259,29 @@ export interface KinematicEventItem {
   metrics?: Record<string, number>;
 }
 
+export type AlertScope = "video" | "all";
+
+export type AlertReviewDecision = "pending" | "confirmed" | "dismissed";
+
+export interface AlertReviewEntry {
+  status: AlertReviewDecision;
+  note: string;
+  updatedAt: string;
+}
+
+export interface ServerAlertReview {
+  id?: string;
+  video_id?: string;
+  scene_id?: string;
+  status: AlertReviewDecision;
+  note: string;
+  updated_at: string;
+}
+
 export interface TriageAlertItem {
+  video_id?: string;
+  video_filename?: string;
+  thumbnail_url?: string;
   scene_id: string;
   t_start: number;
   t_end: number;
@@ -285,21 +307,22 @@ export interface TriageAlertItem {
   focus_t_end?: number;
   peak_t?: number;
   timeline_points?: { t: number; score: number }[];
+  review?: AlertReviewEntry | null;
 }
 
 export interface TriageAlertsResponse {
-  video_id: string;
+  scope?: AlertScope;
+  video_id?: string;
+  video_filename?: string;
+  videos_count?: number;
+  triaged_videos_count?: number;
   risk_threshold: number;
   total_scenes_triaged: number;
   high_risk_count: number;
+  confirmed_vlm_count?: number;
+  needs_review_count?: number;
+  refuted_vlm_count?: number;
+  truncated?: boolean;
   alerts: TriageAlertItem[];
-}
-
-export type AlertReviewDecision = "pending" | "confirmed" | "dismissed";
-
-export interface AlertReviewEntry {
-  status: AlertReviewDecision;
-  note: string;
-  updatedAt: string;
 }
 

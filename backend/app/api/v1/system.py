@@ -75,6 +75,7 @@ def get_system_telemetry():
         "vlm_artifact_metadata_v1",
         "d1_triage_v1",
         "d1_triage_v2",
+        "triage_reviews_v1",
     ]
     for t_name in table_names:
         try:

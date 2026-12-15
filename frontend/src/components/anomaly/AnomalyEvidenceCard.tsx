@@ -16,6 +16,7 @@ import {
 import type {
   AlertReviewDecision,
   AlertReviewEntry,
+  AlertScope,
   TriageAlertItem,
 } from "@/lib/types";
 import { apiClient } from "@/lib/api";
@@ -29,10 +30,13 @@ import { useLanguage } from "@/lib/language";
 
 interface AnomalyEvidenceCardProps {
   videoId: string;
+  scope?: AlertScope;
   alert: TriageAlertItem | null;
   review?: AlertReviewEntry;
-  onSaveReview: (sceneId: string, decision: AlertReviewDecision, note: string) => void;
-  onSeekTo: (time: number, interval?: [number, number]) => void;
+  isSavingReview?: boolean;
+  reviewError?: string | null;
+  onSaveReview: (videoId: string, sceneId: string, decision: AlertReviewDecision, note: string) => void;
+  onSeekTo: (time: number, interval?: [number, number], targetVideoId?: string) => void;
 }
 
 function formatClock(sec: number): string {
@@ -44,8 +48,11 @@ function formatClock(sec: number): string {
 
 export const AnomalyEvidenceCard: React.FC<AnomalyEvidenceCardProps> = ({
   videoId,
+  scope = "video",
   alert,
   review,
+  isSavingReview = false,
+  reviewError = null,
   onSaveReview,
   onSeekTo,
 }) => {
@@ -56,7 +63,7 @@ export const AnomalyEvidenceCard: React.FC<AnomalyEvidenceCardProps> = ({
 
   useEffect(() => {
     setNote(review?.note || "");
-  }, [alert?.scene_id, review?.note]);
+  }, [alert?.video_id, alert?.scene_id, review?.note]);
 
   if (!alert) {
     return (
@@ -68,6 +75,7 @@ export const AnomalyEvidenceCard: React.FC<AnomalyEvidenceCardProps> = ({
     );
   }
 
+  const targetVideoId = alert.video_id || videoId;
   const [focusStart, focusEnd] = getAlertFocusInterval(alert);
   const fusedPct = Math.round((alert.fused_risk_score ?? alert.d1_risk_score ?? 0) * 100);
   const d1Pct = Math.round((alert.d1_risk_score ?? 0) * 100);
@@ -80,7 +88,7 @@ export const AnomalyEvidenceCard: React.FC<AnomalyEvidenceCardProps> = ({
   const handleExportClip = async () => {
     setIsExporting(true);
     try {
-      const res = await apiClient.exportClip(videoId, focusStart, focusEnd);
+      const res = await apiClient.exportClip(targetVideoId, focusStart, focusEnd);
       if (res?.download_url) {
         const a = document.createElement("a");
         a.href = apiClient.getDownloadUrl(res.download_url);
@@ -109,6 +117,11 @@ export const AnomalyEvidenceCard: React.FC<AnomalyEvidenceCardProps> = ({
             <span className="text-[11px] font-mono text-[var(--text-muted)]">
               ({isTh ? "ฉาก" : "Scene"} {formatClock(alert.t_start)}–{formatClock(alert.t_end)})
             </span>
+            {scope === "all" && alert.video_filename && (
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold border border-[var(--line)] bg-[var(--bg)] text-[var(--accent)]">
+                {alert.video_filename}
+              </span>
+            )}
 
             {alert.vlm_status === "confirmed" || alert.vlm_confirmed ? (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30">
@@ -170,7 +183,7 @@ export const AnomalyEvidenceCard: React.FC<AnomalyEvidenceCardProps> = ({
           </button>
 
           <Link
-            href={`/?videoId=${encodeURIComponent(videoId)}`}
+            href={`/?videoId=${encodeURIComponent(targetVideoId)}`}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[var(--line)] bg-[var(--card-bg)] hover:border-[var(--accent)] text-xs font-semibold text-[var(--text)] transition-colors"
           >
             <Search className="w-3.5 h-3.5 text-[var(--accent)]" />
@@ -229,7 +242,7 @@ export const AnomalyEvidenceCard: React.FC<AnomalyEvidenceCardProps> = ({
                   <button
                     key={`${ev.tag}-${ev.track_id}-${idx}`}
                     type="button"
-                    onClick={() => onSeekTo(ev.peak_timestamp, [ev.t_start, ev.t_end])}
+                    onClick={() => onSeekTo(ev.peak_timestamp, [ev.t_start, ev.t_end], targetVideoId)}
                     className="w-full text-left rounded-lg border border-[var(--line)] bg-[var(--panel)] hover:border-[var(--accent)] p-2 transition-colors cursor-pointer space-y-0.5"
                   >
                     <div className="flex items-center justify-between">
@@ -283,11 +296,11 @@ export const AnomalyEvidenceCard: React.FC<AnomalyEvidenceCardProps> = ({
         </div>
       </div>
 
-      {/* Operator Review Controls (stored locally in browser localStorage) */}
+      {/* Operator Review Controls (persisted to server LanceDB triage_reviews_v1) */}
       <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-semibold text-[var(--text)]">
-            {isTh ? "บันทึกผลตรวจสอบของผู้ดูแล (Local Triage)" : "Operator Triage Decision (Local)"}
+            {isTh ? "บันทึกผลตรวจสอบของผู้ดูแล (บันทึกลงระบบ)" : "Operator Triage Decision (Saved to Server)"}
           </span>
           {review && (
             <span className="text-[10px] font-mono text-[var(--text-muted)]">
@@ -300,15 +313,23 @@ export const AnomalyEvidenceCard: React.FC<AnomalyEvidenceCardProps> = ({
           type="text"
           value={note}
           onChange={(e) => setNote(e.target.value)}
+          disabled={isSavingReview}
           placeholder={isTh ? "หมายเหตุเพิ่มเติม (เช่น แจ้ง รปภ. ชั้น 3 แล้ว)..." : "Optional operator note..."}
-          className="w-full rounded-lg border border-[var(--line)] bg-[var(--panel)] px-3 py-1.5 text-xs text-[var(--text)] placeholder-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+          className="w-full rounded-lg border border-[var(--line)] bg-[var(--panel)] px-3 py-1.5 text-xs text-[var(--text)] placeholder-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
         />
+
+        {reviewError && (
+          <p role="alert" className="text-[11px] text-rose-600 dark:text-rose-300">
+            {reviewError}
+          </p>
+        )}
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => onSaveReview(alert.scene_id, "confirmed", note)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
+            disabled={isSavingReview}
+            onClick={() => onSaveReview(targetVideoId, alert.scene_id, "confirmed", note)}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer disabled:opacity-50 ${
               review?.status === "confirmed"
                 ? "bg-rose-600 text-white border-rose-600"
                 : "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:bg-rose-500/20"
@@ -320,8 +341,9 @@ export const AnomalyEvidenceCard: React.FC<AnomalyEvidenceCardProps> = ({
 
           <button
             type="button"
-            onClick={() => onSaveReview(alert.scene_id, "dismissed", note)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
+            disabled={isSavingReview}
+            onClick={() => onSaveReview(targetVideoId, alert.scene_id, "dismissed", note)}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer disabled:opacity-50 ${
               review?.status === "dismissed"
                 ? "bg-emerald-600 text-white border-emerald-600"
                 : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20"
@@ -333,8 +355,9 @@ export const AnomalyEvidenceCard: React.FC<AnomalyEvidenceCardProps> = ({
 
           <button
             type="button"
-            onClick={() => onSaveReview(alert.scene_id, "pending", note)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--line)] bg-[var(--panel)] text-[var(--text-muted)] hover:text-[var(--text)] transition-colors cursor-pointer"
+            disabled={isSavingReview}
+            onClick={() => onSaveReview(targetVideoId, alert.scene_id, "pending", note)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--line)] bg-[var(--panel)] text-[var(--text-muted)] hover:text-[var(--text)] transition-colors cursor-pointer disabled:opacity-50"
           >
             <span>{isTh ? "รีเซ็ตเป็นรอตรวจ" : "Reset Pending"}</span>
           </button>

@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Download,
   Loader2,
   Play,
   RefreshCw,
@@ -14,16 +15,17 @@ import { apiClient } from "@/lib/api";
 import type {
   AlertReviewDecision,
   AlertReviewEntry,
+  AlertScope,
   TriageAlertItem,
   TriageAlertsResponse,
 } from "@/lib/types";
 import {
+  alertKey,
   buildRiskHeatmap,
   computeTriageSummary,
   getAlertFocusInterval,
-  loadAlertReviews,
-  saveAlertReview,
 } from "@/lib/hallwayLabels";
+import { buildIncidentReportCsv, downloadIncidentCsv } from "@/lib/incidentExport";
 import { useCaptionStatus, useVideoWorkspace } from "@/lib/useVideoWorkspace";
 import { AppHeader } from "@/components/layout/AppHeader";
 import { VideoSidebar } from "@/components/sidebar/VideoSidebar";
@@ -40,19 +42,26 @@ export default function EventsPage() {
   const { language } = useLanguage();
   const isTh = language === "th";
 
+  const [scope, setScope] = useState<AlertScope>("video");
+  const scopeRef = useRef<AlertScope>("video");
+  scopeRef.current = scope;
+
   const [alertsData, setAlertsData] = useState<TriageAlertsResponse | null>(null);
   const [isLoadingAlerts, setIsLoadingAlerts] = useState(false);
   const [alertsError, setAlertsError] = useState<string | null>(null);
-  const [selectedSceneId, setSelectedSceneId] = useState<string | null>(null);
+  const [selectedAlertKey, setSelectedAlertKey] = useState<string | null>(null);
 
   // Filters
   const [onlyHighRisk, setOnlyHighRisk] = useState(true);
   const [confirmedOnly, setConfirmedOnly] = useState(false);
   const [showRefuted, setShowRefuted] = useState(false);
+  const [pendingOnly, setPendingOnly] = useState(false);
   const [activeTag, setActiveTag] = useState("all");
 
-  // Local operator reviews
+  // Server-backed operator reviews keyed by "${video_id}:${scene_id}"
   const [reviews, setReviews] = useState<Record<string, AlertReviewEntry>>({});
+  const [savingReviewKey, setSavingReviewKey] = useState<string | null>(null);
+  const [reviewError, setReviewError] = useState<string | null>(null);
 
   // Player state
   const [seekTime, setSeekTime] = useState<number | null>(null);
@@ -65,36 +74,91 @@ export default function EventsPage() {
   const [showShortcutModal, setShowShortcutModal] = useState(false);
 
   const alertsReqIdRef = useRef(0);
+  const alertsAbortRef = useRef<AbortController | null>(null);
+
+  const fetchAlertsForScope = useCallback(
+    async (targetScope: AlertScope, videoId?: string, opts?: { silent?: boolean }) => {
+      if (targetScope === "video" && !videoId) return;
+      alertsAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      alertsAbortRef.current = ctrl;
+      const reqId = ++alertsReqIdRef.current;
+      if (!opts?.silent) {
+        setIsLoadingAlerts(true);
+      }
+      setAlertsError(null);
+      try {
+        const res =
+          targetScope === "all"
+            ? await apiClient.getAllTriageAlerts({ minRisk: 0.0 }, ctrl.signal)
+            : await apiClient.getTriageAlerts(videoId as string, { minRisk: 0.0 }, ctrl.signal);
+        if (reqId !== alertsReqIdRef.current || ctrl.signal.aborted) return;
+        setAlertsData(res);
+        setReviews((prev) => {
+          const next = targetScope === "all" ? {} : { ...prev };
+          for (const item of res.alerts || []) {
+            if (item.review) {
+              next[alertKey(item, videoId)] = item.review;
+            }
+          }
+          return next;
+        });
+      } catch (err: any) {
+        if (
+          reqId !== alertsReqIdRef.current ||
+          ctrl.signal.aborted ||
+          err?.name === "CanceledError" ||
+          err?.code === "ERR_CANCELED"
+        ) {
+          return;
+        }
+        const detail = err?.response?.data?.detail;
+        setAlertsError(typeof detail === "string" ? detail : "โหลดรายการแจ้งเตือนไม่สำเร็จ");
+      } finally {
+        if (reqId === alertsReqIdRef.current && !ctrl.signal.aborted && !opts?.silent) {
+          setIsLoadingAlerts(false);
+        }
+      }
+    },
+    []
+  );
 
   const workspace = useVideoWorkspace({
-    onVideoChanged: () => {
+    onVideoChanged: (_video, selectOpts) => {
+      if (selectOpts?.preserveSearch) return;
+      setScope("video");
       setAlertsData(null);
       setAlertsError(null);
-      setSelectedSceneId(null);
+      setSelectedAlertKey(null);
       setSeekTime(null);
       setHighlightInterval(null);
       setActiveTag("all");
+      setReviewError(null);
+    },
+    onVideoDeleted: (deletedId) => {
+      if (scopeRef.current !== "all") return;
+      setAlertsData((prev) =>
+        prev
+          ? {
+              ...prev,
+              alerts: (prev.alerts || []).filter((a) => a.video_id !== deletedId),
+            }
+          : prev
+      );
+      setReviews((prev) => {
+        const next: Record<string, AlertReviewEntry> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (!k.startsWith(`${deletedId}:`)) next[k] = v;
+        }
+        return next;
+      });
+      void fetchAlertsForScope("all", undefined, { silent: true });
     },
   });
 
   const activeVideoId = workspace.selectedVideo?.id;
-
-  const fetchAlerts = useCallback(async (videoId: string) => {
-    const reqId = ++alertsReqIdRef.current;
-    setIsLoadingAlerts(true);
-    setAlertsError(null);
-    try {
-      const res = await apiClient.getTriageAlerts(videoId, { minRisk: 0.0 });
-      if (reqId !== alertsReqIdRef.current) return;
-      setAlertsData(res);
-    } catch (err: any) {
-      if (reqId !== alertsReqIdRef.current) return;
-      const detail = err?.response?.data?.detail;
-      setAlertsError(typeof detail === "string" ? detail : "โหลดรายการแจ้งเตือนไม่สำเร็จ");
-    } finally {
-      if (reqId === alertsReqIdRef.current) setIsLoadingAlerts(false);
-    }
-  }, []);
+  const activeVideoIdRef = useRef<string | undefined>(activeVideoId);
+  activeVideoIdRef.current = activeVideoId;
 
   const {
     captionStatus,
@@ -106,37 +170,56 @@ export default function EventsPage() {
     pokePolling,
   } = useCaptionStatus(activeVideoId, {
     onRunningTick: () => {
-      if (activeVideoId) void fetchAlerts(activeVideoId);
+      void fetchAlertsForScope(scopeRef.current, activeVideoIdRef.current, { silent: true });
     },
     onTransitionToTerminal: () => {
       // Guaranteed final fetch after Phase 2 flushes VLM confirmed/refuted verdicts to d1_triage_v2
-      if (activeVideoId) void fetchAlerts(activeVideoId);
+      void fetchAlertsForScope(scopeRef.current, activeVideoIdRef.current, { silent: true });
     },
   });
 
   useEffect(() => {
+    if (scope !== "all") return;
+    void fetchAlertsForScope("all", activeVideoIdRef.current);
+    return () => {
+      alertsAbortRef.current?.abort();
+    };
+  }, [scope, fetchAlertsForScope]);
+
+  useEffect(() => {
+    if (scope !== "video") return;
     if (!activeVideoId) {
       setAlertsData(null);
       setReviews({});
       return;
     }
-    setReviews(loadAlertReviews(activeVideoId));
-    void fetchAlerts(activeVideoId);
-  }, [activeVideoId, fetchAlerts]);
+    void fetchAlertsForScope("video", activeVideoId);
+    return () => {
+      alertsAbortRef.current?.abort();
+    };
+  }, [scope, activeVideoId, fetchAlertsForScope]);
 
   const allAlerts = alertsData?.alerts || [];
   const riskThreshold = alertsData?.risk_threshold ?? 0.38;
 
-  // Derived KPI counts over FULL unfiltered scene list
+  // Derived KPI counts over FULL unfiltered scene list for the active scope
   const summary = useMemo(
     () => computeTriageSummary(allAlerts, riskThreshold),
     [allAlerts, riskThreshold]
   );
 
-  // Derived Risk Heatmap (bounded <= 600 bins, never spikes VLM-refuted scenes)
+  // Derived Risk Heatmap scoped strictly to the video currently loaded in VideoPlayer
+  const activeVideoAlerts = useMemo(
+    () =>
+      scope === "all"
+        ? allAlerts.filter((a) => a.video_id === activeVideoId)
+        : allAlerts.filter((a) => !a.video_id || a.video_id === activeVideoId),
+    [allAlerts, scope, activeVideoId]
+  );
+
   const riskHeatmap = useMemo(
-    () => buildRiskHeatmap(allAlerts, workspace.selectedVideo?.duration_sec || 0, 600),
-    [allAlerts, workspace.selectedVideo?.duration_sec]
+    () => buildRiskHeatmap(activeVideoAlerts, workspace.selectedVideo?.duration_sec || 0, 600),
+    [activeVideoAlerts, workspace.selectedVideo?.duration_sec]
   );
 
   // Client-side filtered alert queue (0ms toggle latency)
@@ -146,6 +229,10 @@ export default function EventsPage() {
       if (!showRefuted && item.vlm_status === "refuted") return false;
       if (onlyHighRisk && risk < riskThreshold) return false;
       if (confirmedOnly && !(item.vlm_status === "confirmed" || item.vlm_confirmed)) return false;
+      if (pendingOnly) {
+        const rev = reviews[alertKey(item, activeVideoId)] || item.review;
+        if (rev && rev.status !== "pending") return false;
+      }
       if (activeTag !== "all") {
         const wanted = activeTag.toLowerCase();
         const hasTag = (item.action_tags || []).some((t) => t.toLowerCase() === wanted);
@@ -154,28 +241,34 @@ export default function EventsPage() {
       }
       return true;
     });
-  }, [allAlerts, onlyHighRisk, confirmedOnly, showRefuted, activeTag, riskThreshold]);
+  }, [allAlerts, onlyHighRisk, confirmedOnly, showRefuted, pendingOnly, reviews, activeVideoId, activeTag, riskThreshold]);
 
-  // Keep selectedAlert synced with visible queue
+  // Keep selectedAlert synced with visible queue using composite key
   const selectedAlert = useMemo(() => {
-    if (!selectedSceneId) return filteredAlerts[0] || null;
+    if (!selectedAlertKey) return filteredAlerts[0] || null;
     return (
-      filteredAlerts.find((a) => a.scene_id === selectedSceneId) ||
-      allAlerts.find((a) => a.scene_id === selectedSceneId) ||
+      filteredAlerts.find((a) => alertKey(a, activeVideoId) === selectedAlertKey) ||
+      allAlerts.find((a) => alertKey(a, activeVideoId) === selectedAlertKey) ||
       filteredAlerts[0] ||
       null
     );
-  }, [selectedSceneId, filteredAlerts, allAlerts]);
+  }, [selectedAlertKey, filteredAlerts, allAlerts, activeVideoId]);
+
+  const effectiveSelectedKey = selectedAlert ? alertKey(selectedAlert, activeVideoId) : null;
+  const selectedReview = selectedAlert
+    ? reviews[alertKey(selectedAlert, activeVideoId)] || selectedAlert.review || undefined
+    : undefined;
 
   const effectiveHighlightInterval = useMemo<[number, number] | null>(() => {
-    if (highlightInterval) return highlightInterval;
     if (!selectedAlert) return null;
+    if (selectedAlert.video_id && selectedAlert.video_id !== activeVideoId) return null;
+    if (highlightInterval) return highlightInterval;
     const risk = selectedAlert.fused_risk_score ?? selectedAlert.d1_risk_score ?? 0;
     if (risk >= riskThreshold || selectedAlert.vlm_confirmed) {
       return getAlertFocusInterval(selectedAlert);
     }
     return null;
-  }, [highlightInterval, selectedAlert, riskThreshold]);
+  }, [highlightInterval, selectedAlert, activeVideoId, riskThreshold]);
 
   const triggerSeek = useCallback((time: number, interval?: [number, number]) => {
     setSeekTime(time);
@@ -183,27 +276,85 @@ export default function EventsPage() {
     if (interval) setHighlightInterval(interval);
   }, []);
 
+  const navigateAndSeek = useCallback(
+    async (time: number, interval?: [number, number], targetVideoId?: string) => {
+      if (targetVideoId && targetVideoId !== activeVideoIdRef.current) {
+        let targetVideo = workspace.videos.find((v) => v.id === targetVideoId);
+        if (!targetVideo) {
+          const refreshed = await workspace.fetchVideos(targetVideoId);
+          targetVideo = refreshed.find((v) => v.id === targetVideoId);
+        }
+        if (!targetVideo) return;
+        workspace.selectVideo(targetVideo, { preserveSearch: true });
+      }
+      triggerSeek(time, interval);
+    },
+    [workspace, triggerSeek]
+  );
+
   const handleSelectAlert = useCallback(
     (alert: TriageAlertItem) => {
-      setSelectedSceneId(alert.scene_id);
+      setSelectedAlertKey(alertKey(alert, activeVideoIdRef.current));
+      setReviewError(null);
       const [start, end] = getAlertFocusInterval(alert);
-      triggerSeek(start, [start, end]);
+      void navigateAndSeek(start, [start, end], alert.video_id);
     },
-    [triggerSeek]
+    [navigateAndSeek]
   );
 
   const handleSaveReview = useCallback(
-    (sceneId: string, decision: AlertReviewDecision, note: string) => {
-      if (!activeVideoId) return;
-      const next = saveAlertReview(activeVideoId, sceneId, {
+    async (targetVideoId: string, sceneId: string, decision: AlertReviewDecision, note: string) => {
+      if (!targetVideoId || !sceneId) return;
+      const key = `${targetVideoId}:${sceneId}`;
+      const cleanNote = note.trim();
+      const prevEntry = reviews[key];
+      const optimistic: AlertReviewEntry = {
         status: decision,
-        note: note.trim(),
+        note: cleanNote,
         updatedAt: new Date().toISOString(),
-      });
-      setReviews(next);
+      };
+      setSavingReviewKey(key);
+      setReviewError(null);
+      setReviews((prev) => ({ ...prev, [key]: optimistic }));
+      try {
+        const saved = await apiClient.saveTriageReview(targetVideoId, sceneId, decision, cleanNote);
+        setReviews((prev) => ({ ...prev, [key]: saved }));
+      } catch (err: any) {
+        setReviews((prev) => {
+          const next = { ...prev };
+          if (prevEntry) {
+            next[key] = prevEntry;
+          } else {
+            delete next[key];
+          }
+          return next;
+        });
+        const detail = err?.response?.data?.detail;
+        setReviewError(
+          typeof detail === "string"
+            ? detail
+            : isTh
+            ? "บันทึกผลตรวจสอบลงเซิร์ฟเวอร์ไม่สำเร็จ"
+            : "Failed to save triage review to server"
+        );
+      } finally {
+        setSavingReviewKey((curr) => (curr === key ? null : curr));
+      }
     },
-    [activeVideoId]
+    [reviews, isTh]
   );
+
+  const handleExportCsv = useCallback(() => {
+    if (filteredAlerts.length === 0) return;
+    const csv = buildIncidentReportCsv(filteredAlerts, reviews, {
+      fallbackVideoId: activeVideoId,
+      fallbackVideoFilename: workspace.selectedVideo?.filename,
+      language: isTh ? "th" : "en",
+    });
+    const stamp = new Date().toISOString().slice(0, 10);
+    const label = scope === "all" ? "all-cameras" : activeVideoId || "video";
+    downloadIncidentCsv(csv, `anomaly-report-${label}-${stamp}.csv`);
+  }, [filteredAlerts, reviews, activeVideoId, workspace.selectedVideo?.filename, isTh, scope]);
 
   const workerOffline = Boolean(captionStatus?.worker && captionStatus.worker.status !== "healthy");
   const isInterrupted = captionStatus?.status === "interrupted";
@@ -253,6 +404,44 @@ export default function EventsPage() {
 
               {/* Action Controls */}
               <div className="flex flex-wrap items-center gap-2">
+                {/* Scope Switcher: This Video vs All Videos Inbox */}
+                <div className="inline-flex items-center rounded-xl border border-[var(--line)] bg-[var(--bg)] p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setScope("video")}
+                    aria-pressed={scope === "video"}
+                    className={`px-2.5 py-1.5 rounded-lg font-medium transition-colors cursor-pointer ${
+                      scope === "video"
+                        ? "bg-[var(--panel)] text-[var(--accent)] font-semibold shadow-sm"
+                        : "text-[var(--text-muted)] hover:text-[var(--text)]"
+                    }`}
+                  >
+                    {isTh ? "วิดีโอนี้" : "This Video"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setScope("all")}
+                    aria-pressed={scope === "all"}
+                    className={`px-2.5 py-1.5 rounded-lg font-medium transition-colors cursor-pointer ${
+                      scope === "all"
+                        ? "bg-[var(--panel)] text-[var(--accent)] font-semibold shadow-sm"
+                        : "text-[var(--text-muted)] hover:text-[var(--text)]"
+                    }`}
+                  >
+                    {isTh ? `ทุกวิดีโอ (${workspace.videos.length})` : `All Videos (${workspace.videos.length})`}
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={filteredAlerts.length === 0}
+                  onClick={handleExportCsv}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] hover:border-[var(--accent)] text-xs font-semibold text-[var(--text)] transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-[var(--accent)]" />
+                  <span>{isTh ? "ส่งออก CSV" : "Export CSV"}</span>
+                </button>
+
                 {workerOffline && (
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-xs font-semibold text-rose-600 dark:text-rose-300">
                     <WifiOff className="w-3.5 h-3.5" />
@@ -342,7 +531,7 @@ export default function EventsPage() {
                   </span>
                   {summary.needsReviewVlm > 0 && (
                     <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
-                      {isTh ? `(+${summary.needsReviewVlm} รอตรวจสอบ)` : `(${summary.needsReviewVlm} review)`}
+                      {isTh ? `(${summary.needsReviewVlm} รอตรวจสอบ)` : `(${summary.needsReviewVlm} review)`}
                     </span>
                   )}
                 </div>
@@ -398,10 +587,13 @@ export default function EventsPage() {
               {/* Selected Alert Evidence Inspector */}
               <AnomalyEvidenceCard
                 videoId={workspace.selectedVideo.id}
+                scope={scope}
                 alert={selectedAlert}
-                review={selectedAlert ? reviews[selectedAlert.scene_id] : undefined}
-                onSaveReview={handleSaveReview}
-                onSeekTo={triggerSeek}
+                review={selectedReview}
+                isSavingReview={Boolean(effectiveSelectedKey && savingReviewKey === effectiveSelectedKey)}
+                reviewError={reviewError}
+                onSaveReview={(vid, sid, dec, note) => void handleSaveReview(vid, sid, dec, note)}
+                onSeekTo={(time, interval, targetVid) => void navigateAndSeek(time, interval, targetVid)}
               />
             </>
           ) : (
@@ -426,7 +618,9 @@ export default function EventsPage() {
             alerts={filteredAlerts}
             totalTriaged={summary.totalTriaged}
             riskThreshold={riskThreshold}
-            selectedSceneId={selectedAlert?.scene_id || null}
+            scope={scope}
+            activeVideoId={activeVideoId}
+            selectedAlertKey={effectiveSelectedKey}
             keyframes={workspace.keyframeRecords}
             reviews={reviews}
             isLoading={isLoadingAlerts}
@@ -437,6 +631,8 @@ export default function EventsPage() {
             onToggleConfirmedOnly={setConfirmedOnly}
             showRefuted={showRefuted}
             onToggleShowRefuted={setShowRefuted}
+            pendingOnly={pendingOnly}
+            onTogglePendingOnly={setPendingOnly}
             activeTag={activeTag}
             onSelectTag={setActiveTag}
             tagCounts={summary.byTag}

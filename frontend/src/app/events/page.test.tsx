@@ -8,6 +8,8 @@ const mocks = vi.hoisted(() => ({
   getVideoKeyframes: vi.fn(),
   getCaptionStatus: vi.fn(),
   getTriageAlerts: vi.fn(),
+  getAllTriageAlerts: vi.fn(),
+  saveTriageReview: vi.fn(),
   rebuildCaptions: vi.fn(),
   cancelCaptions: vi.fn(),
   deleteVideo: vi.fn(),
@@ -24,6 +26,8 @@ vi.mock("@/lib/api", () => ({
     getVideoKeyframes: mocks.getVideoKeyframes,
     getCaptionStatus: mocks.getCaptionStatus,
     getTriageAlerts: mocks.getTriageAlerts,
+    getAllTriageAlerts: mocks.getAllTriageAlerts,
+    saveTriageReview: mocks.saveTriageReview,
     rebuildCaptions: mocks.rebuildCaptions,
     cancelCaptions: mocks.cancelCaptions,
     deleteVideo: mocks.deleteVideo,
@@ -125,6 +129,67 @@ beforeEach(() => {
       },
     ],
   });
+  mocks.getAllTriageAlerts.mockResolvedValue({
+    scope: "all",
+    video_id: "",
+    videos_count: 2,
+    triaged_videos_count: 2,
+    risk_threshold: 0.38,
+    total_scenes_triaged: 2,
+    high_risk_count: 2,
+    alerts: [
+      {
+        video_id: "vid_hallway_1",
+        video_filename: "hallway_cam.mp4",
+        scene_id: "sc_confirmed",
+        t_start: 0,
+        t_end: 25,
+        d1_risk_score: 0.72,
+        fused_risk_score: 0.86,
+        person_prob: 0.95,
+        vehicle_prob: 0.01,
+        behavior_label: "bending_picking_up",
+        primary_color: "dark",
+        caption_priority: "high_risk",
+        action_tags: ["bending_picking_up"],
+        flags: {},
+        kinematics: { events: [] },
+        vlm_status: "confirmed",
+        vlm_confirmed: true,
+        vlm_reason: "Person crouched near locker and tried handle.",
+        caption_summary: "Person crouches near hallway locker.",
+      },
+      {
+        video_id: "vid_gate_2",
+        video_filename: "gate_cam.mp4",
+        thumbnail_url: "/api/v1/videos/frame-preview?path=gate_mid.jpg",
+        scene_id: "sc_arson_2",
+        t_start: 1,
+        t_end: 15,
+        d1_risk_score: 0.63,
+        fused_risk_score: 0.47,
+        person_prob: 0.9,
+        vehicle_prob: 0.0,
+        behavior_label: "loitering_pacing",
+        primary_color: "dark",
+        caption_priority: "high_risk",
+        action_tags: ["fire_or_explosion"],
+        flags: { fire_smoke_or_explosion: 0.53 },
+        kinematics: {
+          events: [{ tag: "loitering_pacing", t_start: 2, t_end: 10, peak_timestamp: 6, confidence: 0.85, track_id: 1 }],
+        },
+        vlm_status: "needs_review",
+        vlm_confirmed: false,
+        vlm_reason: "Smoke visible near entrance.",
+        caption_summary: "Person holds object near entrance.",
+      },
+    ],
+  });
+  mocks.saveTriageReview.mockImplementation(async (_vid, _sid, status, note) => ({
+    status,
+    note,
+    updatedAt: "2026-12-15T12:00:00Z",
+  }));
   mocks.rebuildCaptions.mockResolvedValue({ status: "started" });
 });
 
@@ -150,12 +215,12 @@ it("loads unified videos, hides refuted alerts by default, shows evidence, saves
   const refutedMatches = await screen.findAllByText("Two students chatting normally.");
   expect(refutedMatches.length).toBeGreaterThanOrEqual(1);
 
-  // Save operator review locally in localStorage
+  // Save operator review via persistent backend API
   fireEvent.click(screen.getByRole("button", { name: /ยืนยันเหตุผิดปกติ/ }));
   await waitFor(() => {
-    const stored = JSON.parse(window.localStorage.getItem("vmr_alert_reviews_v1") || "{}");
-    expect(stored.vid_hallway_1?.sc_confirmed?.status).toBe("confirmed");
+    expect(mocks.saveTriageReview).toHaveBeenCalledWith("vid_hallway_1", "sc_confirmed", "confirmed", "");
   });
+  await screen.findByText(/สถานะปัจจุบัน:\s*confirmed/);
 
   // Trigger anomaly scan calls rebuildCaptions
   fireEvent.click(screen.getByRole("button", { name: /สแกนหาสิ่งผิดปกติ/ }));
@@ -291,4 +356,120 @@ it("handles needs_review status badge, summary count, heatmap retention, and 6th
   );
   expect(screen.getByText(/รอตรวจสอบ \(d1 สูง \/ VLM ปฏิเสธ\)/)).toBeInTheDocument();
   expect(screen.getAllByText(/เปลวไฟ \/ ควัน \/ ระเบิด/).length).toBeGreaterThanOrEqual(1);
+});
+
+it("supports cross-video inbox switching, amber needs_review badge, capped heatmap, and safe CSV export", async () => {
+  const { buildRiskHeatmap } = await import("@/lib/hallwayLabels");
+  const { buildIncidentReportCsv } = await import("@/lib/incidentExport");
+
+  mocks.getVideos.mockResolvedValue([
+    {
+      id: "vid_hallway_1",
+      filename: "hallway_cam.mp4",
+      filepath: "/tmp/hallway_cam.mp4",
+      duration_sec: 45,
+      fps: 25,
+      resolution: "1280x720",
+      total_frames: 1125,
+      ingestion_phase: "caption_ready",
+      created_at: "2026-12-01T00:00:00",
+    },
+    {
+      id: "vid_gate_2",
+      filename: "gate_cam.mp4",
+      filepath: "/tmp/gate_cam.mp4",
+      duration_sec: 20,
+      fps: 25,
+      resolution: "1280x720",
+      total_frames: 500,
+      ingestion_phase: "caption_ready",
+      created_at: "2026-12-01T00:00:00",
+    },
+  ]);
+
+  render(
+    <LanguageProvider>
+      <EventsPage />
+    </LanguageProvider>
+  );
+
+  await screen.findAllByText("Person crouched near locker and tried handle.");
+  fireEvent.click(screen.getByRole("button", { name: /ทุกวิดีโอ/ }));
+
+  const gateAlerts = await screen.findAllByText(/Smoke visible near entrance\./);
+  expect(gateAlerts.length).toBeGreaterThanOrEqual(1);
+  // Amber percentage badge for needs_review (47%) instead of rose
+  const pctBadge = screen.getByText("47%");
+  expect(pctBadge.className).toContain("amber");
+  // Clicking cross-video alert switches camera without wiping the inbox queue
+  fireEvent.click(gateAlerts[0]);
+  expect(screen.getAllByText(/Person crouched near locker/).length).toBeGreaterThanOrEqual(1);
+
+  // Heatmap caps needs_review kinematic spikes at fused_risk_score (0.47), never 0.85
+  const hmCapped = buildRiskHeatmap(
+    [
+      {
+        scene_id: "s_cap",
+        t_start: 0,
+        t_end: 10,
+        d1_risk_score: 0.63,
+        fused_risk_score: 0.47,
+        person_prob: 0.9,
+        vehicle_prob: 0.0,
+        behavior_label: "loitering_pacing",
+        primary_color: "dark",
+        caption_priority: "high_risk",
+        action_tags: [],
+        flags: {},
+        kinematics: {
+          events: [{ tag: "loitering_pacing", t_start: 2, t_end: 6, peak_timestamp: 4, confidence: 0.85, track_id: 1 }],
+        },
+        vlm_status: "needs_review",
+        vlm_confirmed: false,
+        vlm_reason: "",
+        caption_summary: "",
+      },
+    ],
+    10,
+    100
+  );
+  expect(Math.max(...hmCapped)).toBeCloseTo(0.47, 2);
+
+  // CSV export includes UTF-8 BOM and OWASP formula-injection escaping
+  const csv = buildIncidentReportCsv(
+    [
+      {
+        video_id: "vid_gate_2",
+        video_filename: "gate_cam.mp4",
+        scene_id: "sc_inj",
+        t_start: 0,
+        t_end: 10,
+        d1_risk_score: 0.6,
+        fused_risk_score: 0.5,
+        person_prob: 0.9,
+        vehicle_prob: 0.0,
+        behavior_label: "loitering_pacing",
+        primary_color: "dark",
+        caption_priority: "high_risk",
+        action_tags: [],
+        flags: {},
+        kinematics: {},
+        vlm_status: "needs_review",
+        vlm_confirmed: false,
+        vlm_reason: "=HYPERLINK(\"http://evil\")",
+        caption_summary: "",
+      },
+    ],
+    {
+      "vid_gate_2:sc_inj": {
+        status: "confirmed",
+        note: "\t+cmd|'/C calc'!A0",
+        updatedAt: "2026-12-15T12:00:00Z",
+      },
+    },
+    { language: "th" }
+  );
+  expect(csv.startsWith("\uFEFF")).toBe(true);
+  expect(csv).toContain("'=HYPERLINK");
+  expect(csv).toContain("'\t+cmd");
 });

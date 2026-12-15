@@ -144,13 +144,17 @@ class VLMArtifactStore:
         return key
 
     @classmethod
-    def caption_rows(cls, video_id: str, backend: str, require_ready: bool = True, artifact_version: Optional[str] = None) -> List[Dict[str, Any]]:
-        variant = get_variant(backend)
-        # Rows are written scene-by-scene so interrupted jobs can resume, but
-        # retrieval must only see a version after the complete set has been
-        # atomically marked ready.  Otherwise a partial caption run could
-        # silently change Fast ranking while Phase 2 is still running.
-        metadata = cls.metadata(video_id, variant.backend)
+    def _select_ready_captions(
+        cls,
+        video_id: str,
+        rows: List[Dict[str, Any]],
+        metadata: Optional[Dict[str, Any]],
+        variant: VLMVariant,
+        fallback_backend: str,
+        fallback_model_id: str,
+        require_ready: bool,
+        artifact_version: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         active_version = ""
         if metadata:
             active_version = str(metadata.get("active_artifact_version") or "")
@@ -164,20 +168,14 @@ class VLMArtifactStore:
             selected_version = str(metadata.get("pending_artifact_version") or "")
         if not selected_version:
             selected_version = settings.VLM_ARTIFACT_VERSION
-        fallback_backend = str(settings.CAPTION_FALLBACK_BACKEND or "").strip()
-        fallback_model_id = ""
-        if fallback_backend:
-            try:
-                fallback_model_id = get_variant(fallback_backend).model_id
-            except ValueError:
-                fallback_model_id = settings.QWEN_VL_MODEL_ID
-        rows = cls._rows("vlm_caption_artifacts_v1", f"video_id = '{video_id}'", 200000)
+
+        allowed = {variant.backend, "d1_triage_v1"}
+        if fallback_backend and fallback_backend != variant.backend:
+            allowed.add(fallback_backend)
+
         output = []
         for row in rows:
             row_backend = str(row.get("vlm_backend", ""))
-            allowed = {variant.backend, "d1_triage_v1"}
-            if fallback_backend and fallback_backend != variant.backend:
-                allowed.add(fallback_backend)
             if row_backend not in allowed or row.get("artifact_version") != selected_version or row.get("status") != "ready":
                 continue
             if row_backend == variant.backend and row.get("model_revision") != variant.revision and row.get("model_id") != settings.D1_MODEL_ID:
@@ -196,6 +194,97 @@ class VLMArtifactStore:
                 "structured_json": str(row.get("structured_json", "") or ""),
             })
         return output
+
+    @staticmethod
+    def _fallback_backend_info() -> tuple[str, str]:
+        fallback_backend = str(settings.CAPTION_FALLBACK_BACKEND or "").strip()
+        fallback_model_id = ""
+        if fallback_backend:
+            try:
+                fallback_model_id = get_variant(fallback_backend).model_id
+            except ValueError:
+                fallback_model_id = settings.QWEN_VL_MODEL_ID
+        return fallback_backend, fallback_model_id
+
+    @classmethod
+    def caption_rows(cls, video_id: str, backend: str, require_ready: bool = True, artifact_version: Optional[str] = None) -> List[Dict[str, Any]]:
+        variant = get_variant(backend)
+        metadata = cls.metadata(video_id, variant.backend)
+        fallback_backend, fallback_model_id = cls._fallback_backend_info()
+        rows = cls._rows("vlm_caption_artifacts_v1", f"video_id = '{video_id}'", 200000)
+        return cls._select_ready_captions(
+            video_id=video_id,
+            rows=rows,
+            metadata=metadata,
+            variant=variant,
+            fallback_backend=fallback_backend,
+            fallback_model_id=fallback_model_id,
+            require_ready=require_ready,
+            artifact_version=artifact_version,
+        )
+
+    @classmethod
+    def caption_rows_bulk(
+        cls,
+        video_ids: List[str],
+        backend: str,
+        require_ready: bool = False,
+    ) -> Dict[tuple[str, str], str]:
+        """Batch-load caption summaries keyed by (video_id, scene_id) using version/fallback parity."""
+        wanted = {str(v) for v in (video_ids or []) if v}
+        if not wanted:
+            return {}
+        if len(wanted) == 1:
+            vid = next(iter(wanted))
+            return {
+                (vid, str(r.get("id", ""))): str(r.get("caption", "") or "")
+                for r in cls.caption_rows(vid, backend, require_ready=require_ready)
+            }
+
+        variant = get_variant(backend)
+        fallback_backend, fallback_model_id = cls._fallback_backend_info()
+        meta_rows = cls._rows("vlm_artifact_metadata_v1", None, 10000)
+        meta_by_key = {
+            str(m.get("id", "")): m
+            for m in meta_rows
+            if str(m.get("video_id", "")) in wanted
+        }
+
+        cap_cols = [
+            "video_id", "source_id", "id", "caption_text", "source_kind",
+            "t_start", "t_end", "vlm_backend", "artifact_version",
+            "status", "model_revision", "model_id", "structured_json",
+        ]
+        try:
+            tbl = db_manager.get_table("vlm_caption_artifacts_v1")
+            q = tbl.search()
+            if hasattr(q, "select"):
+                q = q.select(cap_cols)
+            all_cap_rows = q.limit(200000).to_list()
+        except Exception:
+            all_cap_rows = cls._rows("vlm_caption_artifacts_v1", None, 200000)
+
+        rows_by_vid: Dict[str, List[Dict[str, Any]]] = {}
+        for r in all_cap_rows:
+            r_vid = str(r.get("video_id", ""))
+            if r_vid in wanted:
+                rows_by_vid.setdefault(r_vid, []).append(r)
+
+        captions_map: Dict[tuple[str, str], str] = {}
+        for vid in wanted:
+            mkey = cls.metadata_id(vid, variant.backend)
+            selected = cls._select_ready_captions(
+                video_id=vid,
+                rows=rows_by_vid.get(vid, []),
+                metadata=meta_by_key.get(mkey),
+                variant=variant,
+                fallback_backend=fallback_backend,
+                fallback_model_id=fallback_model_id,
+                require_ready=require_ready,
+            )
+            for item in selected:
+                captions_map[(vid, str(item.get("id", "")))] = str(item.get("caption", "") or "")
+        return captions_map
 
     @classmethod
     def reconcile_orphan_jobs(cls) -> int:

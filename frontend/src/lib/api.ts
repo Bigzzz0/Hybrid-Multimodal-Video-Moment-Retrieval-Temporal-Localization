@@ -13,8 +13,10 @@ import {
   KinematicEventItem,
   TriageAlertItem,
   TriageAlertsResponse,
+  AlertScope,
   AlertReviewDecision,
   AlertReviewEntry,
+  ServerAlertReview,
 } from "./types";
 
 export type {
@@ -30,9 +32,35 @@ export type {
   KinematicEventItem,
   TriageAlertItem,
   TriageAlertsResponse,
+  AlertScope,
   AlertReviewDecision,
   AlertReviewEntry,
 };
+
+
+function normalizeReview(raw: any): AlertReviewEntry | null {
+  if (!raw || typeof raw !== "object") return null;
+  const status = raw.status as AlertReviewDecision | undefined;
+  if (!status) return null;
+  return {
+    status,
+    note: String(raw.note || ""),
+    updatedAt: String(raw.updatedAt || raw.updated_at || ""),
+  };
+}
+
+function normalizeTriageResponse(data: any): TriageAlertsResponse {
+  const alerts = Array.isArray(data?.alerts)
+    ? data.alerts.map((item: any) => ({
+        ...item,
+        review: normalizeReview(item?.review),
+      }))
+    : [];
+  return {
+    ...data,
+    alerts,
+  };
+}
 
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
@@ -106,11 +134,53 @@ export const apiClient = {
     if (params?.onlyHighRisk !== undefined) queryParams.only_high_risk = params.onlyHighRisk;
     if (params?.actionTag && params.actionTag !== "all") queryParams.action_tag = params.actionTag;
     if (params?.confirmedOnly !== undefined) queryParams.confirmed_only = params.confirmedOnly;
-    const res = await api.get<TriageAlertsResponse>(`/videos/${videoId}/triage-alerts`, {
+    const res = await api.get<TriageAlertsResponse>(`/videos/${encodeURIComponent(videoId)}/triage-alerts`, {
       params: queryParams,
       signal,
     });
-    return res.data;
+    return normalizeTriageResponse(res.data);
+  },
+
+  async getAllTriageAlerts(
+    params?: {
+      minRisk?: number;
+      onlyHighRisk?: boolean;
+      actionTag?: string;
+      confirmedOnly?: boolean;
+      limit?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<TriageAlertsResponse> {
+    const queryParams: Record<string, string | number | boolean> = {};
+    if (params?.minRisk !== undefined) queryParams.min_risk = params.minRisk;
+    if (params?.onlyHighRisk !== undefined) queryParams.only_high_risk = params.onlyHighRisk;
+    if (params?.actionTag && params.actionTag !== "all") queryParams.action_tag = params.actionTag;
+    if (params?.confirmedOnly !== undefined) queryParams.confirmed_only = params.confirmedOnly;
+    if (params?.limit !== undefined) queryParams.limit = params.limit;
+    const res = await api.get<TriageAlertsResponse>(`/videos/triage-alerts`, {
+      params: queryParams,
+      signal,
+    });
+    return normalizeTriageResponse(res.data);
+  },
+
+  async saveTriageReview(
+    videoId: string,
+    sceneId: string,
+    status: AlertReviewDecision,
+    note: string
+  ): Promise<AlertReviewEntry> {
+    const res = await api.put<{ status: string; review: ServerAlertReview }>(
+      `/videos/${encodeURIComponent(videoId)}/triage-alerts/${encodeURIComponent(sceneId)}/review`,
+      { status, note }
+    );
+    return (
+      normalizeReview(res.data?.review) || {
+        status,
+        note,
+        updatedAt: new Date().toISOString(),
+      }
+    );
   },
 
   // 4. Moment Search

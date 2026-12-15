@@ -21,6 +21,7 @@ from app.db.schemas import (
     VLM_ARTIFACT_METADATA_SCHEMA,
     D1_TRIAGE_V1_SCHEMA,
     D1_TRIAGE_V2_SCHEMA,
+    TRIAGE_REVIEW_SCHEMA,
 )
 
 class LanceDBManager:
@@ -80,6 +81,7 @@ class LanceDBManager:
         ensure_table("vlm_artifact_metadata_v1", VLM_ARTIFACT_METADATA_SCHEMA)
         ensure_table("d1_triage_v1", D1_TRIAGE_V1_SCHEMA)
         ensure_table("d1_triage_v2", D1_TRIAGE_V2_SCHEMA)
+        ensure_table("triage_reviews_v1", TRIAGE_REVIEW_SCHEMA)
             
         # 4. Table: search_logs
         ensure_table("search_logs", SEARCH_LOG_SCHEMA)

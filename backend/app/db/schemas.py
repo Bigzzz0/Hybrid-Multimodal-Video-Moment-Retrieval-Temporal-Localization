@@ -273,6 +273,15 @@ D1_TRIAGE_V2_SCHEMA = pa.schema([
     pa.field("vlm_reason", pa.string()),
 ])
 
+TRIAGE_REVIEW_SCHEMA = pa.schema([
+    pa.field("id", pa.string()),
+    pa.field("video_id", pa.string()),
+    pa.field("scene_id", pa.string()),
+    pa.field("status", pa.string()),
+    pa.field("note", pa.string()),
+    pa.field("updated_at", pa.string()),
+])
+
 # ======================= Pydantic Models for REST API =======================
 
 class VideoMetadata(BaseModel):
@@ -378,3 +387,8 @@ class SearchQueryRequest(BaseModel):
 
     class Config:
         extra = "ignore"
+
+
+class TriageReviewRequest(BaseModel):
+    status: Literal["pending", "confirmed", "dismissed"]
+    note: str = Field(default="", max_length=1000)
