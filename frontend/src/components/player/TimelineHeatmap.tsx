@@ -3,7 +3,7 @@
 import React, { useRef, useEffect, useState, useCallback } from "react";
 import { MomentItem, VideoKeyframeItem, DragHandleState, TimelineZoomState } from "@/lib/types";
 import { apiClient } from "@/lib/api";
-import { Sparkles, Activity } from "lucide-react";
+import { Sparkles, Activity, ZoomIn } from "lucide-react";
 import { useLanguage } from "@/lib/language";
 
 function drawRoundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
@@ -18,6 +18,7 @@ function drawRoundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: n
 }
 
 interface TimelineHeatmapProps {
+  showChart?: boolean;
   heatmapData: number[]; // values [0.0 - 1.0]
   heatmapLabel?: string;
   heatmapTone?: "relevance" | "risk";
@@ -40,6 +41,7 @@ interface HoverState {
 }
 
 export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
+  showChart = true,
   heatmapData,
   heatmapLabel,
   heatmapTone = "relevance",
@@ -53,12 +55,25 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
   onBoundaryChange,
 }) => {
   const { language } = useLanguage();
+  const minSpan = highlightInterval ? Math.min(0.5, Math.max(0, highlightInterval[1] - highlightInterval[0])) : 0.5;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   const [zoom, setZoom] = useState<TimelineZoomState>({ scale: 1.0, scrollOffsetSec: 0 });
   const [showMotionLayer, setShowMotionLayer] = useState(false);
   const [isDarkMode, setIsDarkMode] = useState(false);
+
+  const visibleDuration = duration / zoom.scale;
+  // Recenter only once the playhead leaves the visible window, keeping markers
+  // stationary while the user edits a boundary or plays through a close-up.
+  useEffect(() => {
+    if (zoom.scale === 1 || duration <= 0) return;
+    const end = zoom.scrollOffsetSec + visibleDuration;
+    if (currentTime < zoom.scrollOffsetSec || currentTime > end || end > duration + 0.001) {
+      const offset = Math.max(0, Math.min(duration - visibleDuration, currentTime - visibleDuration / 2));
+      if (offset !== zoom.scrollOffsetSec) setZoom({ scale: zoom.scale, scrollOffsetSec: offset });
+    }
+  }, [zoom, visibleDuration, duration, currentTime]);
 
   // Detect and observe theme switching (Light / Dark)
   useEffect(() => {
@@ -116,7 +131,7 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
   // Render Theme-Adaptive Spline Waveform Heatmap
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas || !showChart) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
@@ -193,32 +208,18 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
         }
       }
 
-      // Friendly timeline hint text
-      ctx.fillStyle = isDarkMode ? "rgba(255, 255, 255, 0.45)" : "rgba(0, 0, 0, 0.45)";
-      ctx.font = "10px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
-      ctx.textAlign = "center";
-      ctx.fillText(
-        heatmapTone === "risk"
-          ? language === "th"
-            ? "แถบเวลาวิดีโอ • กดสแกนสิ่งผิดปกติเพื่อแสดงกราฟความเสี่ยงตามเวลา"
-            : "Playback Timeline • Run anomaly scan to display risk heatmap"
-          : language === "th"
-          ? "แถบเวลาเล่นวิดีโอ (คลิกเพื่อเลื่อนดูช่วงต่างๆ) • พิมพ์ค้นหาเพื่อแสดง Heatmap ความเกี่ยวข้อง"
-          : "Playback Timeline (click to seek) • Search a query to display relevance heatmap",
-        width / 2,
-        42
-      );
     } else {
       const n = heatmapData.length;
-      const stepX = width / Math.max(1, n - 1);
+      // Apply the same time transform to curves, selection, pins and playhead.
+      const stepSec = duration / Math.max(1, n - 1);
 
       // 3. Optional Pixel Motion Energy Curve
       if (showMotionLayer && motionData && motionData.length > 0) {
-        const motStep = width / Math.max(1, motionData.length - 1);
+        const motStep = duration / Math.max(1, motionData.length - 1);
         ctx.beginPath();
         for (let i = 0; i < motionData.length; i++) {
           const motVal = Math.max(0, Math.min(1.0, motionData[i] || 0));
-          const mx = i * motStep;
+          const mx = timeToX(i * motStep, width);
           const my = height - (motVal * (height - 8));
           if (i === 0) ctx.moveTo(mx, my);
           else ctx.lineTo(mx, my);
@@ -235,7 +236,7 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
       for (let i = 0; i < n; i++) {
         const rawVal = heatmapData[i] || 0;
         const val = Math.max(0.04, Math.min(1.0, rawVal));
-        const x = i * stepX;
+        const x = timeToX(i * stepSec, width);
         const y = height - (val * (height - 8));
         points.push({ x, y, val });
       }
@@ -257,7 +258,7 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
       }
 
       ctx.beginPath();
-      ctx.moveTo(0, height);
+      ctx.moveTo(points[0].x, height);
       ctx.lineTo(points[0].x, points[0].y);
 
       for (let i = 0; i < points.length - 1; i++) {
@@ -270,7 +271,7 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
         ctx.bezierCurveTo(cpx1, cpy1, cpx2, cpy2, p1.x, p1.y);
       }
 
-      ctx.lineTo(width, height);
+      ctx.lineTo(points[n - 1].x, height);
       ctx.closePath();
       ctx.fillStyle = areaGradient;
       ctx.fill();
@@ -395,6 +396,8 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
       ctx.setLineDash([]);
     }
   }, [
+    showChart,
+    heatmapTone,
     heatmapData,
     motionData,
     duration,
@@ -428,9 +431,9 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
         let newEnd = initEnd;
 
         if (dragState.handleType === "start") {
-          newStart = Math.max(0, Math.min(initEnd - 0.5, initStart + deltaSec));
+          newStart = Math.max(0, Math.min(initEnd - minSpan, initStart + deltaSec));
         } else if (dragState.handleType === "end") {
-          newEnd = Math.min(duration, Math.max(initStart + 0.5, initEnd + deltaSec));
+          newEnd = Math.min(duration, Math.max(initStart + minSpan, initEnd + deltaSec));
         } else if (dragState.handleType === "middle") {
           const span = initEnd - initStart;
           newStart = Math.max(0, Math.min(duration - span, initStart + deltaSec));
@@ -438,10 +441,10 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
         }
 
         for (const kf of keyframeRecords) {
-          if (dragState.handleType === "start" && Math.abs(kf.timestamp - newStart) <= 0.3) {
+          if (dragState.handleType === "start" && kf.timestamp >= 0 && kf.timestamp <= initEnd - minSpan && Math.abs(kf.timestamp - newStart) <= 0.3) {
             newStart = kf.timestamp;
           }
-          if (dragState.handleType === "end" && Math.abs(kf.timestamp - newEnd) <= 0.3) {
+          if (dragState.handleType === "end" && kf.timestamp >= initStart + minSpan && kf.timestamp <= duration && Math.abs(kf.timestamp - newEnd) <= 0.3) {
             newEnd = kf.timestamp;
           }
         }
@@ -450,7 +453,7 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
         return;
       }
 
-      if (highlightInterval && containerRef.current) {
+      if (highlightInterval && onBoundaryChange && containerRef.current) {
         const [ts, te] = highlightInterval;
         const x1 = timeToX(ts, rect.width);
         const x2 = timeToX(te, rect.width);
@@ -464,8 +467,8 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
         }
       }
 
-      const secIdx = Math.floor(hoverTime);
-      const score = heatmapData[secIdx] || 0;
+      const sample = Math.round((hoverTime / duration) * (heatmapData.length - 1));
+      const score = heatmapData[sample] || 0;
 
       let nearestFrameUrl: string | null = null;
       if (keyframeRecords.length > 0) {
@@ -493,7 +496,7 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
         frameUrl: nearestFrameUrl,
       });
     },
-    [duration, zoom, dragState, highlightInterval, onBoundaryChange, xToTime, timeToX, heatmapData, keyframeRecords]
+    [duration, zoom, dragState, highlightInterval, minSpan, onBoundaryChange, xToTime, timeToX, heatmapData, keyframeRecords]
   );
 
   const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -502,7 +505,7 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
 
     const rect = canvas.getBoundingClientRect();
     const clientX = e.clientX - rect.left;
-    if (!highlightInterval) {
+    if (!highlightInterval || !onBoundaryChange) {
       onSeek(xToTime(clientX, rect.width));
       return;
     }
@@ -562,90 +565,82 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
   const peakScore = heatmapData.length > 0 ? Math.max(...heatmapData) : 0;
 
   const formatSeconds = (sec: number) => {
-    const m = Math.floor(sec / 60);
-    const s = (sec % 60).toFixed(2);
-    return `${m.toString().padStart(2, "0")}:${Number(s) < 10 ? "0" : ""}${s}`;
+    const hundredths = Math.round(Math.max(0, sec) * 100);
+    const m = Math.floor(hundredths / 6000);
+    const s = ((hundredths % 6000) / 100).toFixed(2);
+    return `${m.toString().padStart(2, "0")}:${s.padStart(5, "0")}`;
   };
 
   const handleZoom = (level: number) => {
-    setZoom((prev) => ({
+    setZoom({
       scale: level,
       scrollOffsetSec: level === 1.0 ? 0 : Math.max(0, Math.min(duration - duration / level, currentTime - (duration / level) / 2)),
-    }));
+    });
   };
 
   return (
-    <div className="w-full space-y-1.5 select-none relative" ref={containerRef}>
-      {/* Header Info Bar */}
-      <div className="flex items-center justify-between text-xs font-medium px-1">
-        <div className="flex items-center gap-2">
-          <span className="flex items-center gap-1.5">
-            <span className={`w-2 h-2 rounded-full animate-pulse ${heatmapTone === "risk" ? "bg-rose-500" : "bg-[var(--accent)]"}`} />
-            <span className="text-[var(--text)] font-semibold text-xs">
-              {heatmapData && heatmapData.length > 0
+    <div className="relative w-full min-w-0 select-none space-y-1.5" ref={containerRef}>
+      {showChart && (
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span className={`h-2 w-2 shrink-0 rounded-full ${heatmapTone === "risk" ? "bg-rose-500" : "bg-[var(--accent)]"}`} />
+            <span className="font-semibold text-[var(--text)]">
+              {heatmapData.length
                 ? heatmapLabel || (heatmapTone === "risk"
-                    ? (language === "th" ? "กราฟความเสี่ยงสิ่งผิดปกติ (Anomaly Risk Timeline)" : "Anomaly Risk Timeline")
-                    : "Visual Relevance Heatmap")
-                : (language === "th" ? "แถบเวลาเล่นวิดีโอ (Playback Timeline)" : "Playback Timeline")}
+                  ? (language === "th" ? "กราฟความเสี่ยง" : "Anomaly risk")
+                  : (language === "th" ? "ความตรงกับคำค้น" : "Search relevance"))
+                : (language === "th" ? "ไทม์ไลน์" : "Playback timeline")}
             </span>
-          </span>
-
-          {/* Toggle Pixel Motion Curve */}
-          <button
-            type="button"
-            onClick={() => setShowMotionLayer(!showMotionLayer)}
-            aria-pressed={showMotionLayer}
-            aria-label="Toggle motion energy layer"
-            className={`px-2 py-0.5 rounded-lg text-[10px] font-mono flex items-center gap-1 border transition-colors ${
-              showMotionLayer
-                ? "bg-amber-500/15 border-amber-500/40 text-amber-600 dark:text-amber-400 font-semibold"
-                : "bg-[var(--bg)] border-[var(--line)] text-[var(--muted)] hover:text-[var(--text)]"
-            }`}
-            title="Motion energy helps refine boundaries; it is not semantic relevance"
-          >
-            <Activity className="w-2.5 h-2.5" />
-            <span>Motion ΔP</span>
-          </button>
-
-          {/* Zoom Buttons */}
-          <div className="flex items-center gap-0.5 bg-[var(--bg)] border border-[var(--line)] rounded-lg p-0.5 font-mono">
-            {[1.0, 2.0, 4.0].map((lvl) => (
-              <button
-                key={lvl}
-                type="button"
-                onClick={() => handleZoom(lvl)}
-                aria-label={`Timeline zoom ${lvl}x`}
-                className={`px-2 py-0.5 rounded text-[10px] font-bold transition-all ${
-                  zoom.scale === lvl
-                    ? "bg-[var(--panel)] text-[var(--accent)] shadow-sm"
-                    : "text-[var(--muted)] hover:text-[var(--text)]"
-                }`}
+            {peakScore > 0 && (
+              <span
+                title={language === "th" ? "ค่าสูงสุดหลังปรับสเกล ไม่ใช่ค่าความมั่นใจ" : "Normalized peak, not calibrated confidence"}
+                className="text-[11px] font-mono font-semibold text-[var(--accent)]"
               >
-                {lvl}x
+                {language === "th" ? "สูงสุด" : "Peak"} {peakScore.toFixed(2)}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5">
+            {motionData.length > 0 && heatmapData.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowMotionLayer(!showMotionLayer)}
+                aria-pressed={showMotionLayer}
+                className={`flex min-h-11 items-center gap-1 rounded-lg border px-2 ${showMotionLayer
+                  ? "border-amber-500/40 bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                  : "border-[var(--line)] text-[var(--muted)]"}`}
+              >
+                <Activity className="h-4 w-4" />
+                {language === "th" ? "การเคลื่อนไหว" : "Motion"}
               </button>
-            ))}
+            )}
+            <label className="flex items-center gap-1 rounded-xl border border-[var(--line)] pl-2.5 pr-1 text-[var(--text)]">
+              <ZoomIn className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
+              {language === "th" ? "ซูม" : "Zoom"}
+              <select
+                value={zoom.scale}
+                aria-label={language === "th" ? "ซูมไทม์ไลน์" : "Timeline zoom"}
+                onChange={(event) => handleZoom(Number(event.target.value))}
+                className="h-11 cursor-pointer rounded-lg bg-[var(--panel)] font-mono font-semibold text-[var(--accent)]"
+              >
+                {[1, 2, 4].map((level) => <option key={level} value={level}>{level}×</option>)}
+              </select>
+            </label>
           </div>
         </div>
-
-        <div className="flex items-center gap-2">
-          {peakScore > 0 && (
-            <span
-              title="Display-normalized heatmap value, not calibrated confidence"
-              className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-[var(--accent)]/10 text-[var(--accent)] border border-[var(--accent)]/30"
-            >
-              Normalized peak: {peakScore.toFixed(2)}
-            </span>
-          )}
-          <span className="font-mono text-xs text-[var(--muted)]">
-            <b className="text-[var(--accent)] font-bold">{currentTime.toFixed(1)}s</b> / {duration.toFixed(1)}s
-          </span>
+      )}
+      {showChart && zoom.scale > 1 && (
+        <div className="flex justify-between text-[11px] font-mono text-[var(--text-muted)]">
+          <span>{formatSeconds(zoom.scrollOffsetSec)}</span>
+          <span>{formatSeconds(zoom.scrollOffsetSec + visibleDuration)}</span>
         </div>
-      </div>
+      )}
 
       {/* Top-K Moment Anchor Pins Layer */}
-      {moments.length > 0 && duration > 0 && (
-        <div className="relative w-full h-5">
+      {showChart && moments.length > 0 && duration > 0 && (
+        <div className="relative w-full h-8">
           {moments.map((m, idx) => {
+            if (m.t_end < zoom.scrollOffsetSec || m.t_start > zoom.scrollOffsetSec + visibleDuration) return null;
             const wWidth = containerRef.current?.clientWidth || 500;
             const leftPct = Math.max(0, Math.min(100, (timeToX(m.t_start, wWidth) / wWidth) * 100));
             const rightPct = Math.max(leftPct, Math.min(100, (timeToX(m.t_end, wWidth) / wWidth) * 100));
@@ -662,9 +657,10 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
                 <button
                   type="button"
                   onClick={() => onSeek(m.t_start)}
-                  style={{ left: `${pct}%` }}
-                  title={`Jump to event ${m.occurrence_index ?? idx + 1} (${m.t_start.toFixed(1)}s - ${m.t_end.toFixed(1)}s)`}
-                  className="absolute -translate-x-1/2 top-0 px-2 py-0.5 rounded-full bg-[var(--panel)] hover:bg-[var(--bg)] border border-[var(--accent)] text-[10px] font-mono font-bold text-[var(--accent)] shadow-sm hover:scale-105 transition-all flex items-center gap-1 z-20"
+                  style={{ left: `clamp(1.2rem, ${pct}%, calc(100% - 1.2rem))` }}
+                  aria-label={`${language === "th" ? "ไปยังเหตุการณ์" : "Jump to event"} #${idx + 1} (${formatSeconds(m.t_start)} – ${formatSeconds(m.t_end)})`}
+                  title={`${formatSeconds(m.t_start)} – ${formatSeconds(m.t_end)}`}
+                  className="absolute -translate-x-1/2 top-0 h-8 px-2 py-0.5 rounded-full bg-[var(--panel)] hover:bg-[var(--bg)] border border-[var(--accent)] text-[10px] font-mono font-bold text-[var(--accent)] shadow-sm hover:scale-105 transition-all flex items-center gap-1 z-20"
                 >
                   <Sparkles className="w-2.5 h-2.5 text-[var(--accent)]" />
                   <span>#{idx + 1}</span>
@@ -677,6 +673,7 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
 
       {/* Canvas Timeline Viewport with Hover Engine & Drag Handles */}
       <div
+        hidden={!showChart}
         className="relative w-full rounded-xl overflow-visible group"
         onMouseMove={handleMouseMove}
         onMouseLeave={handleMouseLeave}
@@ -685,6 +682,7 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
       >
         <canvas
           ref={canvasRef}
+          aria-hidden="true"
           className="w-full h-12 rounded-xl border border-[var(--line)] shadow-inner transition-colors"
         />
 
@@ -713,13 +711,13 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
                   />
                   {hoverState.score > 0 && (
                     <span className="absolute bottom-0.5 right-0.5 text-[9px] font-mono font-bold bg-black/80 px-1 py-0.2 rounded text-white">
-                      {(hoverState.score * 100).toFixed(0)}%
+                      {hoverState.score.toFixed(2)}
                     </span>
                   )}
                 </div>
               ) : (
                 <div className="w-full h-14 rounded-lg bg-[var(--bg)] flex items-center justify-center text-[10px] text-[var(--muted)] font-mono">
-                  No Thumbnail
+                  {language === "th" ? "ไม่มีภาพตัวอย่าง" : "No thumbnail"}
                 </div>
               )}
               <span className="font-mono text-[11px] font-bold text-[var(--text)] tracking-wider">
@@ -732,14 +730,72 @@ export const TimelineHeatmap: React.FC<TimelineHeatmapProps> = ({
         )}
       </div>
 
+      {duration > 0 && Number.isFinite(duration) && (
+        <div className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2"
+          onKeyDown={(event) => event.stopPropagation()}>
+          <label className="block text-xs font-semibold text-[var(--text)]">
+            <span className="flex items-center justify-between gap-1">
+              {language === "th" ? "เลื่อนไปยังเวลาในวิดีโอ" : "Seek through video"}
+              <span aria-hidden="true" className="font-mono text-[var(--accent)]">{formatSeconds(currentTime)}</span>
+            </span>
+            <input
+              type="range"
+              min={0}
+              max={duration}
+              step={0.01}
+              value={Math.min(duration, Math.max(0, currentTime))}
+              aria-valuetext={formatSeconds(currentTime)}
+              onChange={(event) => onSeek(event.currentTarget.valueAsNumber)}
+              className="block h-11 w-full cursor-pointer accent-[var(--accent)]"
+            />
+          </label>
+          {highlightInterval && onBoundaryChange && (
+            <fieldset className="min-w-0 space-y-1">
+              <legend className="text-xs font-semibold text-[var(--text)]">
+                {language === "th" ? "ปรับขอบเขตคลิป" : "Adjust clip boundaries"}
+              </legend>
+              <div className="grid gap-x-4 sm:grid-cols-2">
+                <label className="block min-w-0 text-xs text-[var(--text-muted)]">
+                  <span className="flex justify-between gap-2">
+                    {language === "th" ? "เริ่มคลิป" : "Clip start"}
+                    <span className="font-mono">{formatSeconds(highlightInterval[0])}</span>
+                  </span>
+                  <input
+                    type="range" min={0}
+                    max={Math.max(0, highlightInterval[1] - minSpan)}
+                    step={0.01} value={highlightInterval[0]}
+                    aria-valuetext={formatSeconds(highlightInterval[0])}
+                    onChange={(event) => onBoundaryChange(event.currentTarget.valueAsNumber, highlightInterval[1])}
+                    className="block h-11 w-full cursor-pointer accent-[var(--accent)]"
+                  />
+                </label>
+                <label className="block min-w-0 text-xs text-[var(--text-muted)]">
+                  <span className="flex justify-between gap-2">
+                    {language === "th" ? "จบคลิป" : "Clip end"}
+                    <span className="font-mono">{formatSeconds(highlightInterval[1])}</span>
+                  </span>
+                  <input
+                    type="range" min={Math.min(duration, highlightInterval[0] + minSpan)}
+                    max={duration} step={0.01} value={highlightInterval[1]}
+                    aria-valuetext={formatSeconds(highlightInterval[1])}
+                    onChange={(event) => onBoundaryChange(highlightInterval[0], event.currentTarget.valueAsNumber)}
+                    className="block h-11 w-full cursor-pointer accent-[var(--accent)]"
+                  />
+                </label>
+              </div>
+            </fieldset>
+          )}
+        </div>
+      )}
+
       {/* Drag Instruction Cue */}
       {highlightInterval && (
-        <div className="flex items-center justify-between text-[10px] font-mono text-[var(--muted)] px-1">
-          <span className="flex items-center gap-1">
-            <span className="text-[var(--accent)] font-semibold">◄ Drag Brackets ►</span> to fine-tune event boundary
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-1 font-mono text-[10px] text-[var(--muted)]">
+          {showChart && onBoundaryChange && <span className="hidden items-center gap-1 sm:flex">
+            <span className="font-semibold text-[var(--accent)]">{language === "th" ? "ลากขอบช่วงเวลา" : "Drag the brackets"}</span>{language === "th" ? "เพื่อปรับจุดเริ่มและจุดจบ" : " to fine-tune the boundary"}
+          </span>}
           <span className="text-[var(--text)] font-medium">
-            Active Event: {highlightInterval[0].toFixed(1)}s - {highlightInterval[1].toFixed(1)}s ({(highlightInterval[1] - highlightInterval[0]).toFixed(1)}s)
+            {language === "th" ? "ช่วงที่เลือก:" : "Selected range:"} {highlightInterval[0].toFixed(1)}s - {highlightInterval[1].toFixed(1)}s ({(highlightInterval[1] - highlightInterval[0]).toFixed(1)}s)
           </span>
         </div>
       )}

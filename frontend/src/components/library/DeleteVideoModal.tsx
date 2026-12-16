@@ -1,9 +1,10 @@
 "use client";
 
-import React from "react";
-import { AlertTriangle, Loader2, Trash2 } from "lucide-react";
+import React, { useEffect, useId, useRef } from "react";
+import { AlertTriangle, Film, Loader2, Trash2 } from "lucide-react";
 import type { VideoMetadata } from "@/lib/types";
 import { useLanguage } from "@/lib/language";
+import { videoDetails } from "./videoDetails";
 
 interface DeleteVideoModalProps {
   video: VideoMetadata | null;
@@ -20,60 +21,107 @@ export const DeleteVideoModal: React.FC<DeleteVideoModalProps> = ({
   onCancel,
   onConfirm,
 }) => {
-  const { t } = useLanguage();
+  const { language, t } = useLanguage();
+  const th = language === "th";
+  const titleId = useId();
+  const fileId = useId();
+  const warningId = useId();
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const trigger = document.activeElement;
+    const previousOverflow = document.body.style.overflow;
+    dialog.showModal();
+    document.body.style.overflow = "hidden";
+    return () => {
+      dialog.close();
+      document.body.style.overflow = previousOverflow;
+      if (trigger instanceof HTMLElement && trigger.isConnected) {
+        trigger.focus({ preventScroll: true });
+      }
+    };
+  }, [video?.id]);
+
+  useEffect(() => {
+    // Keep focus inside the dialog while both buttons are disabled. On failure
+    // return to the safe action, so another Enter cannot retry by accident.
+    if (isDeleting) dialogRef.current?.focus({ preventScroll: true });
+    else cancelRef.current?.focus({ preventScroll: true });
+  }, [video?.id, isDeleting, deleteError]);
+
   if (!video) return null;
+  const details = videoDetails(video);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="app-panel border border-red-500/30 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4 animate-in fade-in zoom-in-95 duration-200">
-        <div className="flex items-center gap-3 text-red-500">
-          <div className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/20">
-            <AlertTriangle className="w-6 h-6 text-red-500" />
-          </div>
-          <div>
-            <h3 className="text-base font-bold text-[var(--text)]">{t("modal.deleteTitle")}</h3>
-            <p className="text-xs text-[var(--muted)]">{t("modal.deleteDesc")}</p>
+    <dialog
+      ref={dialogRef}
+      aria-labelledby={titleId}
+      aria-describedby={`${fileId} ${warningId}`}
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!isDeleting) onCancel();
+      }}
+      onKeyDown={(event) => event.stopPropagation()}
+      className="fixed inset-0 m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-md overflow-y-auto overscroll-contain rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-0 text-[var(--text)] shadow-2xl backdrop:bg-black/60 backdrop:backdrop-blur-sm"
+    >
+      <div className="space-y-4 p-4 sm:p-6">
+        <div className="flex items-center gap-3">
+          <span className="rounded-xl bg-red-500/10 p-2.5 text-[var(--danger)]">
+            <AlertTriangle aria-hidden="true" className="size-5" />
+          </span>
+          <h2 id={titleId} className="text-lg font-semibold">
+            {th ? "ลบวิดีโอนี้ถาวรไหม?" : "Permanently delete this video?"}
+          </h2>
+        </div>
+
+        <div className="flex items-start gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--panel-elevated)] p-3">
+          <Film aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-[var(--text-muted)]" />
+          <div className="min-w-0 [overflow-wrap:anywhere]">
+            <p id={fileId} className="text-sm font-semibold"><bdi>{video.filename}</bdi></p>
+            {details && <p className="mt-1 font-mono text-xs text-[var(--text-muted)]">{details}</p>}
+            <p className="mt-1 font-mono text-xs text-[var(--text-muted)]">ID: {video.id}</p>
           </div>
         </div>
 
-        <p className="text-sm text-[var(--text)]">
-          {t("modal.deleteConfirm")}{" "}
-          <span className="font-semibold text-[var(--accent)]">&quot;{video.filename}&quot;</span>?
+        <p id={warningId} className="text-sm leading-relaxed">
+          {th
+            ? "ระบบจะลบไฟล์ต้นฉบับ ดัชนีค้นหา คำบรรยาย และคลิปที่ส่งออกไว้บนเซิร์ฟเวอร์ กู้คืนไม่ได้ กรุณาดาวน์โหลดคลิปที่ต้องการเก็บไว้ก่อน"
+            : "This deletes the source file, search index, captions and exported clips stored on the server. This can’t be undone. Download any clips you want to keep first."}
         </p>
 
-        <p className="text-xs text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 p-3 rounded-xl border border-red-200 dark:border-red-900/50 leading-relaxed">
-          {t("modal.deleteWarning")}
-        </p>
-
-        {deleteError && <p className="text-xs text-red-500 font-medium">{deleteError}</p>}
-
-        <div className="flex items-center justify-end gap-3 pt-2">
-          <button
-            type="button"
-            disabled={isDeleting}
-            onClick={onCancel}
-            className="px-4 py-2 rounded-xl bg-[var(--panel)] hover:bg-[var(--line)]/50 text-[var(--text)] text-xs font-semibold border border-[var(--line)] transition-colors cursor-pointer"
-          >
-            {t("modal.cancel")}
-          </button>
-          <button
-            type="button"
-            disabled={isDeleting}
-            onClick={onConfirm}
-            className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-semibold shadow-sm transition-colors flex items-center gap-2 disabled:opacity-50 cursor-pointer"
-          >
-            {isDeleting ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin" /> {t("modal.deleting")}
-              </>
-            ) : (
-              <>
-                <Trash2 className="w-4 h-4" /> {t("modal.delete")}
-              </>
-            )}
-          </button>
-        </div>
+        {deleteError && (
+          <p role="alert" className="rounded-lg bg-red-500/10 p-3 text-sm text-red-800 [overflow-wrap:anywhere] dark:text-red-200">
+            {deleteError}
+          </p>
+        )}
       </div>
-    </div>
+
+      <div className="sticky bottom-0 flex flex-wrap items-center justify-end gap-2 border-t border-[var(--line)] bg-[var(--panel)] p-4 sm:px-6">
+        <button
+          ref={cancelRef}
+          type="button"
+          disabled={isDeleting}
+          onClick={onCancel}
+          className="min-h-11 flex-1 rounded-xl border border-[var(--line-strong)] px-4 text-sm font-semibold hover:bg-[var(--card-hover)] disabled:opacity-60 sm:flex-none"
+        >
+          {t("modal.cancel")}
+        </button>
+        <button
+          type="button"
+          disabled={isDeleting}
+          onClick={onConfirm}
+          aria-live="polite"
+          className="flex min-h-11 flex-auto items-center justify-center gap-2 rounded-xl bg-red-700 px-4 text-sm font-semibold text-white hover:bg-red-800 disabled:cursor-wait sm:flex-none"
+        >
+          {isDeleting
+            ? <Loader2 aria-hidden="true" className="size-4 animate-spin" />
+            : <Trash2 aria-hidden="true" className="size-4" />}
+          {isDeleting ? t("modal.deleting") : th ? "ลบถาวร" : "Delete permanently"}
+        </button>
+      </div>
+    </dialog>
   );
 };

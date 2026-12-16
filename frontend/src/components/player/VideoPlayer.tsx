@@ -13,7 +13,9 @@ import {
   ChevronRight,
   Download,
   Loader2,
-  Sparkles,
+  Gauge,
+  ChartSpline,
+  ListRestart,
 } from "lucide-react";
 import { TimelineHeatmap } from "./TimelineHeatmap";
 import { GroundingEvidence, MomentItem, VideoKeyframeItem, VideoMetadata } from "@/lib/types";
@@ -68,12 +70,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   searchQuery,
 }) => {
   const { language, t } = useLanguage();
+  const isThai = language === "th";
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [isMuted, setIsMuted] = useState(false);
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1.0);
-  const [isLoopActive, setIsLoopActive] = useState(false);
+  const [clipMode, setClipMode] = useState<"once" | "loop" | null>(null);
+  const [playbackBlocked, setPlaybackBlocked] = useState(false);
+  const [exportFailed, setExportFailed] = useState(false);
   const [maskEnabled, setMaskEnabled] = useState(true);
   const [showHeatmap, setShowHeatmap] = useState(true);
   const [isExportingCurrent, setIsExportingCurrent] = useState(false);
@@ -121,11 +126,22 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (!groundingArtifact || !maskEnabled) return;
   }, [groundingArtifact, maskEnabled]);
 
+  const play = React.useCallback((video: HTMLVideoElement) => {
+    const source = video.currentSrc;
+    void video.play()?.catch((error) => {
+      // A new seek or pause can interrupt play without a playback failure.
+      if (error?.name !== "AbortError" && source === video.currentSrc && video.paused) {
+        setPlaybackBlocked(true);
+      }
+    });
+  }, []);
+
   // Handle external seek requests (supports repeat-clicking same timestamp via seekSeq)
   // Run before the prevStreamUrlRef update below so same-render src + seekTime changes
   // defer the seek until onLoadedMetadata instead of being wiped by browser reload.
   useEffect(() => {
     if (seekTime === null || seekTime === undefined || !videoRef.current) return;
+    setClipMode(null);
     const videoEl = videoRef.current;
     const isSourceChanging = prevStreamUrlRef.current !== streamUrl;
     if (isSourceChanging || isLoadingSourceRef.current || (typeof videoEl.readyState === "number" && videoEl.readyState === 0)) {
@@ -136,16 +152,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     pendingSeekRef.current = null;
     videoEl.currentTime = seekTime;
     setCurrentTime(seekTime);
-    Promise.resolve(videoEl.play?.()).catch(() => { });
-    setIsPlaying(true);
-  }, [seekTime, seekSeq, streamUrl]);
+    play(videoEl);
+  }, [seekTime, seekSeq, streamUrl, play]);
 
   // Reset transient player state when video source changes
   useEffect(() => {
     if (prevStreamUrlRef.current === streamUrl) return;
     prevStreamUrlRef.current = streamUrl;
     isLoadingSourceRef.current = true;
-    setIsLoopActive(false);
+    setIsPlaying(false);
+    setClipMode(null);
+    setPlaybackBlocked(false);
+    setExportFailed(false);
     setGroundingArtifact(null);
     lastTrackRef.current = null;
     if (seekTime === null || seekTime === undefined) {
@@ -164,8 +182,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     pendingSeekRef.current = null;
     videoRef.current.currentTime = target;
     setCurrentTime(target);
-    Promise.resolve(videoRef.current.play?.()).catch(() => { });
-    setIsPlaying(true);
+    play(videoRef.current);
   };
 
   // Playback rate
@@ -175,49 +192,95 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   }, [playbackSpeed]);
 
+  const clipStart = highlightInterval?.[0];
+  const clipEnd = highlightInterval?.[1];
+  const hasClip = clipStart !== undefined && clipEnd !== undefined && clipEnd > clipStart;
+
+  useEffect(() => {
+    setClipMode(null);
+  }, [clipStart, clipEnd]);
+
   const togglePlay = () => {
-    if (!videoRef.current) return;
-    if (isPlaying) {
-      videoRef.current.pause();
-      setIsPlaying(false);
-    } else {
-      videoRef.current.play();
-      setIsPlaying(true);
-    }
-  };
-
-  const handleTimeUpdate = () => {
-    if (!videoRef.current) return;
-    const curr = videoRef.current.currentTime;
-    setCurrentTime(curr);
-
-    // Loop moment interval if enabled
-    if (isLoopActive && highlightInterval) {
-      const [ts, te] = highlightInterval;
-      if (curr >= te - 0.06 || curr < ts - 0.2) {
-        videoRef.current.currentTime = ts;
-        if (!isPlaying) {
-          videoRef.current.play().catch(() => { });
-          setIsPlaying(true);
-        }
-      }
-    }
+    const video = videoRef.current;
+    if (!video) return;
+    if (isPlaying) video.pause();
+    else play(video);
   };
 
   const handleSeek = (time: number) => {
-    if (videoRef.current) {
-      videoRef.current.currentTime = time;
-      setCurrentTime(time);
-    }
+    const video = videoRef.current;
+    if (!video) return;
+    // A deliberate jump should never snap the user back into the old selection.
+    if (clipMode === "once" || !hasClip || time < clipStart || time >= clipEnd) setClipMode(null);
+    if (video.readyState === 0 && pendingSeekRef.current !== null) pendingSeekRef.current = time;
+    video.currentTime = time;
+    setCurrentTime(time);
   };
 
-  const handleStepFrame = (frames: number) => {
-    if (!videoRef.current) return;
-    const frameDuration = 1.0 / Math.max(10, fps);
-    const target = Math.max(0, Math.min(duration, videoRef.current.currentTime + frames * frameDuration));
-    videoRef.current.currentTime = target;
-    setCurrentTime(target);
+  const playClip = (mode: "once" | "loop") => {
+    const video = videoRef.current;
+    if (!video || !hasClip) return;
+    if (mode === "loop" && clipMode === "loop") {
+      setClipMode(null);
+      return;
+    }
+    handleSeek(clipStart);
+    setClipMode(mode);
+    play(video);
   };
+
+  const handleTimeUpdate = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (hasClip && clipMode && video.currentTime >= clipEnd) {
+      if (clipMode === "loop") {
+        const atEnd = video.ended;
+        video.currentTime = clipStart;
+        if (atEnd) play(video);
+      } else {
+        video.pause();
+        video.currentTime = clipEnd;
+        setClipMode(null);
+      }
+    }
+    setCurrentTime(video.currentTime);
+  };
+
+  const frameRate = Number.isFinite(fps) && fps > 0 ? fps : 25;
+  const handleStepFrame = (frames: number) => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.pause();
+    handleSeek(Math.max(0, Math.min(duration, video.currentTime + frames / frameRate)));
+  };
+
+  // Follow the shortcut guide without stealing keystrokes from forms or dialogs.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+      const target = event.target instanceof HTMLElement ? event.target : document.activeElement;
+      if (target?.closest('input, textarea, select, [contenteditable="true"], [role="textbox"], [role="slider"]') ||
+          document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]')) return;
+      const key = event.key.toLowerCase();
+      if (key === " " && target?.closest('button, a, [role="button"], [role="tab"]')) return;
+      switch (key) {
+        case " ": if (!event.repeat) togglePlay(); break;
+        case "j": handleSeek(Math.max(0, currentTime - 5)); break;
+        case "k": videoRef.current?.pause(); break;
+        case "l": handleSeek(Math.min(duration, currentTime + 5)); break;
+        case ",": handleStepFrame(-1); break;
+        case ".": handleStepFrame(1); break;
+        case "r":
+          if (!hasClip) return;
+          if (!event.repeat) playClip("loop");
+          break;
+        default: return;
+      }
+      event.preventDefault();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
 
   const formatTime = (secs: number) => {
     const safe = Math.max(0, Number.isFinite(secs) ? secs : 0);
@@ -229,13 +292,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const handleExportCurrentClip = async () => {
     if (!videoMetadata?.id) return;
     setIsExportingCurrent(true);
+    setExportFailed(false);
 
     const tStart = highlightInterval ? highlightInterval[0] : Math.max(0, currentTime - 3);
     const tEnd = highlightInterval ? highlightInterval[1] : Math.min(duration, currentTime + 3);
 
     try {
       const res = await apiClient.exportClip(videoMetadata.id, tStart, tEnd);
-      if (res && res.download_url) {
+      if (!res?.download_url) {
+        setExportFailed(true);
+      } else {
         const a = document.createElement("a");
         a.href = apiClient.getDownloadUrl(res.download_url);
         a.download = res.clip_filename;
@@ -243,8 +309,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         a.click();
         document.body.removeChild(a);
       }
-    } catch (err) {
-      console.error("Export current clip failed:", err);
+    } catch {
+      setExportFailed(true);
     } finally {
       setIsExportingCurrent(false);
     }
@@ -260,54 +326,53 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return language === "th" ? "กล้องวงจรปิด" : "CCTV Stream";
   };
 
+  const playLabel = isPlaying ? (isThai ? "หยุดชั่วคราว" : "Pause") : (isThai ? "เล่น" : "Play");
+  const speedLabel = isThai ? "ความเร็ว" : "Speed";
+  const control = "flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-[var(--text-muted)] hover:bg-[var(--line)] hover:text-[var(--text)] transition-colors";
+  const action = "flex min-h-11 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-xs font-semibold transition-colors";
+
   return (
-    <div className="w-full app-panel rounded-2xl p-4 sm:p-5 flex flex-col gap-3.5 border border-[var(--line)] shadow-sm">
-      {/* Video Title & Specs Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-        <div>
-          <h2 className="text-base font-bold text-[var(--text)] tracking-tight">
-            {videoMetadata?.filename || "street.mp4"}
+    <div className="app-panel flex w-full min-w-0 flex-col gap-3 rounded-2xl p-4 sm:p-5">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0 max-w-full">
+          <h2 className="truncate text-base font-bold tracking-tight text-[var(--text)]" title={videoMetadata?.filename}>
+            {videoMetadata?.filename || (isThai ? "วิดีโอ" : "Video")}
           </h2>
           <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--muted)] font-mono">
-            <span>{videoMetadata?.resolution || "1920×1080"}</span>
-            <span>·</span>
-            <span>{fps} fps</span>
+            {videoMetadata?.resolution && <span>{videoMetadata.resolution} ·</span>}
+            <span>{frameRate} fps</span>
             <span>·</span>
             <span>{formatTime(duration)}</span>
             <span>·</span>
             <span className="font-sans font-medium">{getCategoryLabel()}</span>
           </div>
         </div>
-
-        {/* Header Right Controls: Heatmap Toggle & Speed Pills */}
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setShowHeatmap(!showHeatmap)}
-            className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all ${showHeatmap
-              ? "bg-[var(--line)]/50 border-[var(--accent)] text-[var(--accent)]"
-              : "border-[var(--line)] text-[var(--muted)] hover:text-[var(--text)]"
-              }`}
-          >
-            {t("player.heatmap")}
-          </button>
-
-          {/* Segmented Speed Pills [ 1x ] [ 2x ] [ 4x ] */}
-          <div className="flex items-center bg-[var(--bg)] border border-[var(--line)] rounded-xl p-0.5 font-mono text-xs">
-            {[1.0, 2.0, 4.0].map((rate) => (
-              <button
-                key={rate}
-                type="button"
-                onClick={() => setPlaybackSpeed(rate)}
-                className={`px-2.5 py-1 rounded-lg font-bold transition-all ${playbackSpeed === rate
-                  ? "bg-[var(--panel)] text-[var(--text)] shadow-sm"
-                  : "text-[var(--muted)] hover:text-[var(--text)]"
-                  }`}
-              >
-                {rate}x
-              </button>
-            ))}
-          </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="flex min-h-11 items-center gap-1.5 rounded-xl border border-[var(--line)] pl-2.5 pr-1 text-xs font-semibold text-[var(--text)]">
+            <Gauge className="h-4 w-4 text-[var(--muted)]" aria-hidden="true" />
+            {speedLabel}
+            <select
+              aria-label={speedLabel}
+              value={playbackSpeed}
+              onChange={(event) => setPlaybackSpeed(Number(event.target.value))}
+              className="h-11 cursor-pointer rounded-lg bg-[var(--panel)] font-mono text-[var(--accent)]"
+            >
+              {[0.5, 1, 1.5, 2, 4].map((rate) => <option key={rate} value={rate}>{rate}×</option>)}
+            </select>
+          </label>
+          {(heatmapData.length > 0 || hasClip || keyframeRecords.length > 0) && (
+            <button
+              type="button"
+              onClick={() => setShowHeatmap(!showHeatmap)}
+              aria-pressed={showHeatmap}
+              className={`${action} ${showHeatmap
+                ? "border-[var(--accent)] bg-[var(--accent-subtle)] text-[var(--accent)]"
+                : "border-[var(--line)] text-[var(--muted)] hover:text-[var(--text)]"}`}
+            >
+              <ChartSpline className="h-4 w-4" aria-hidden="true" />
+              {heatmapData.length > 0 ? (isThai ? "กราฟ" : "Heatmap") : (isThai ? "ไทม์ไลน์" : "Timeline")}
+            </button>
+          )}
         </div>
       </div>
 
@@ -316,26 +381,19 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         <video
           ref={videoRef}
           src={streamUrl}
+          muted={isMuted}
           onLoadedMetadata={handleLoadedMetadata}
           onTimeUpdate={handleTimeUpdate}
-          onPlay={() => setIsPlaying(true)}
+          playsInline
+          onPlay={() => { setPlaybackBlocked(false); setIsPlaying(true); }}
           onPause={() => setIsPlaying(false)}
           className="w-full h-full object-contain"
         />
 
         <canvas ref={canvasRef} className="absolute inset-0 w-full h-full pointer-events-none" aria-hidden="true" />
 
-        {/* OSD Top-Left: Active Video Filename */}
-        <div className="absolute top-3 left-3 flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-black/70 backdrop-blur-sm border border-white/10 text-white font-mono text-[11px] max-w-[60%] truncate">
-          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 flex-shrink-0" />
-          <span className="truncate">{videoMetadata?.filename || "video.mp4"}</span>
-        </div>
-
-        {/* OSD Top-Right: Real Elapsed Video Timestamp */}
-        <div className="absolute top-3 right-3 px-2.5 py-1 rounded-md bg-black/70 backdrop-blur-sm border border-white/10 text-white font-mono text-[11px]">
-          <span>
-            {formatTime(currentTime)} / {formatTime(duration)}
-          </span>
+        <div className="pointer-events-none absolute right-2 top-2 rounded-md bg-black/70 px-2 py-1 font-mono text-[11px] text-white" aria-hidden="true">
+          {formatTime(currentTime)} / {formatTime(duration)}
         </div>
 
         {/* SAM Mask Toggle Button */}
@@ -343,149 +401,124 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           <button
             type="button"
             onClick={() => setMaskEnabled((value) => !value)}
-            className="absolute bottom-3 left-3 z-10 rounded-lg border border-white/20 bg-black/75 px-2.5 py-1 text-[10px] font-mono text-white hover:bg-black"
+            className="absolute bottom-3 left-3 z-10 min-h-11 rounded-lg border border-white/20 bg-black/75 px-2.5 py-1 text-[10px] font-mono text-white hover:bg-black"
           >
             {maskEnabled ? t("player.hideMask") : t("player.showMask")}
           </button>
         )}
 
-        {/* Video Overlay Play/Pause Action */}
-        <div
+        <button
+          type="button"
           onClick={togglePlay}
-          className="absolute inset-0 flex items-center justify-center bg-black/10 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+          aria-label={isThai ? `${playLabel}วิดีโอ` : `${playLabel} video`}
+          className="absolute inset-0 flex items-center justify-center bg-black/10 opacity-0 transition-opacity hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-offset-[-3px]"
         >
-          <div className="w-14 h-14 rounded-full bg-[var(--accent)] text-white flex items-center justify-center shadow-lg transform group-hover:scale-105 transition-transform">
-            {isPlaying ? <Pause className="w-6 h-6 fill-current" /> : <Play className="w-6 h-6 ml-0.5 fill-current" />}
-          </div>
-        </div>
+          <span className="flex h-14 w-14 items-center justify-center rounded-full bg-black/70 text-white shadow-lg">
+            {isPlaying ? <Pause className="h-6 w-6 fill-current" /> : <Play className="ml-0.5 h-6 w-6 fill-current" />}
+          </span>
+        </button>
       </div>
 
-      {/* Studio Control Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 px-1 text-xs text-[var(--muted)]">
-        {/* Left: Round Play Button, Frame Stepper, Video Time & Camera Time */}
-        <div className="flex items-center gap-2 sm:gap-3">
-          {/* Round Blue Play Button matching Mockup */}
-          <button
-            type="button"
-            onClick={togglePlay}
-            className="w-9 h-9 rounded-full bg-[var(--accent)] text-white hover:opacity-95 flex items-center justify-center shadow-sm transition-all"
-            title={isPlaying ? (language === "th" ? "หยุดชั่วคราว (Space)" : "Pause (Space)") : (language === "th" ? "เล่น (Space)" : "Play (Space)")}
-          >
-            {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 ml-0.5 fill-current" />}
+      {playbackBlocked && (
+        <p role="status" className="text-xs text-[var(--text)]">
+          {isThai ? "เริ่มเล่นไม่ได้ กดปุ่มเล่นเพื่อลองอีกครั้ง" : "Playback didn’t start. Press Play to retry."}
+        </p>
+      )}
+
+      <div className="flex flex-wrap items-center justify-between gap-y-1 text-xs">
+        <button
+          type="button"
+          onClick={togglePlay}
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-text)] hover:bg-[var(--accent-hover)]"
+          aria-label={playLabel}
+          title={`${playLabel} (Space)`}
+        >
+          {isPlaying ? <Pause className="h-4 w-4 fill-current" /> : <Play className="ml-0.5 h-4 w-4 fill-current" />}
+        </button>
+        <span className="whitespace-nowrap px-1 font-mono text-[11px] font-semibold text-[var(--text)] sm:px-3 sm:text-xs">
+          {formatTime(currentTime)}<span className="text-[var(--muted)]"> / {formatTime(duration)}</span>
+        </span>
+        <div className="mr-auto hidden items-center rounded-xl bg-[var(--bg)] sm:flex">
+          <button type="button" onClick={() => handleStepFrame(-1)} title={t("player.stepBack")} className={control}>
+            <ChevronLeft className="h-4 w-4" />
           </button>
+          <span className="font-mono text-[11px] text-[var(--muted)]">F:{Math.floor(currentTime * frameRate)}</span>
+          <button type="button" onClick={() => handleStepFrame(1)} title={t("player.stepForward")} className={control}>
+            <ChevronRight className="h-4 w-4" />
+          </button>
+        </div>
+        <button type="button" onClick={() => handleSeek(Math.max(0, currentTime - 5))} title={t("player.rewind")} className={control}>
+          <RotateCcw className="h-4 w-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => setIsMuted(!isMuted)}
+          title={isMuted ? t("player.unmute") : t("player.mute")}
+          className={control}
+        >
+          {isMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            const video = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
+            if (document.fullscreenElement) void document.exitFullscreen();
+            else if (video?.requestFullscreen) void video.requestFullscreen();
+            else video?.webkitEnterFullscreen?.();
+          }}
+          title={t("player.fullscreen")}
+          className={control}
+        >
+          <Maximize className="h-4 w-4" />
+        </button>
+      </div>
 
-          {/* Real Elapsed Video Time */}
-          <div className="flex items-center gap-2 font-mono text-xs text-[var(--text)] font-semibold">
-            <span>
-              {formatTime(currentTime)} / {formatTime(duration)}
-            </span>
-          </div>
-
-          {/* Frame Steppers */}
-          <div className="hidden sm:flex items-center gap-0.5 bg-[var(--bg)] border border-[var(--line)] rounded-xl p-0.5">
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        {hasClip && (
+          <>
             <button
               type="button"
-              onClick={() => handleStepFrame(-1)}
-              title={t("player.stepBack")}
-              className="p-1 hover:bg-[var(--line)] text-[var(--muted)] hover:text-[var(--text)] rounded-lg transition-colors"
+              onClick={() => playClip("once")}
+              className={`${action} border-[var(--line)] bg-[var(--accent-subtle)] text-[var(--accent)] hover:border-[var(--accent)]`}
             >
-              <ChevronLeft className="w-3.5 h-3.5" />
+              <ListRestart className="h-4 w-4" aria-hidden="true" />
+              {isThai ? "เล่นช่วงนี้" : "Play clip"}
             </button>
-            <span className="text-[10px] font-mono text-[var(--muted)] px-1">
-              F:{Math.floor(currentTime * Math.max(10, fps))}
-            </span>
             <button
               type="button"
-              onClick={() => handleStepFrame(1)}
-              title={t("player.stepForward")}
-              className="p-1 hover:bg-[var(--line)] text-[var(--muted)] hover:text-[var(--text)] rounded-lg transition-colors"
-            >
-              <ChevronRight className="w-3.5 h-3.5" />
-            </button>
-          </div>
-
-          {/* Rewind 5s */}
-          <button
-            type="button"
-            onClick={() => handleSeek(Math.max(0, currentTime - 5))}
-            title={t("player.rewind")}
-            className="p-1.5 rounded-xl hover:bg-[var(--line)] text-[var(--muted)] hover:text-[var(--text)] transition-colors"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-          </button>
-
-          {/* Mute Toggle */}
-          <button
-            type="button"
-            onClick={() => {
-              if (videoRef.current) {
-                videoRef.current.muted = !isMuted;
-                setIsMuted(!isMuted);
-              }
-            }}
-            title={isMuted ? t("player.unmute") : t("player.mute")}
-            className="p-1.5 rounded-xl hover:bg-[var(--line)] text-[var(--muted)] hover:text-[var(--text)] transition-colors"
-          >
-            {isMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
-          </button>
-
-          {/* A-B Loop Toggle */}
-          {highlightInterval && (
-            <button
-              type="button"
-              onClick={() => setIsLoopActive(!isLoopActive)}
-              className={`px-2 py-1 rounded-xl text-xs font-mono font-semibold flex items-center gap-1 border transition-all ${isLoopActive
-                ? "bg-[var(--accent)] text-white border-[var(--accent)] shadow-sm"
-                : "border-[var(--line)] text-[var(--muted)] hover:text-[var(--text)]"
-                }`}
+              onClick={() => playClip("loop")}
+              aria-pressed={clipMode === "loop"}
               title={t("player.loop")}
+              className={`${action} ${clipMode === "loop"
+                ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-text)]"
+                : "border-[var(--line)] text-[var(--text)] hover:border-[var(--accent)]"}`}
             >
-              <Repeat className="w-3 h-3" />
-              <span>{isLoopActive ? "Loop ON" : "Loop"}</span>
+              <Repeat className="h-4 w-4" aria-hidden="true" />
+              {isThai ? "วนซ้ำ" : "Loop"}
             </button>
-          )}
-        </div>
-
-        {/* Right: Export Clip Button & Fullscreen */}
-        <div className="flex items-center gap-2">
-          {/* Export Current Clip Button matching Mockup */}
-          <button
-            type="button"
-            onClick={handleExportCurrentClip}
-            disabled={isExportingCurrent}
-            className="px-3 py-1.5 rounded-xl border border-[var(--line)] hover:border-[var(--accent)] bg-[var(--panel)] text-[var(--text)] text-xs font-semibold flex items-center gap-1.5 transition-all shadow-sm cursor-pointer disabled:opacity-50"
-          >
-            {isExportingCurrent ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)]" />
-            ) : (
-              <Download className="w-3.5 h-3.5 text-[var(--muted)]" />
-            )}
-            <span>{isExportingCurrent ? t("player.exporting") : t("player.exportClip")}</span>
-          </button>
-
-          {/* Fullscreen */}
-          <button
-            type="button"
-            onClick={() => {
-              if (videoRef.current) {
-                if (document.fullscreenElement) {
-                  document.exitFullscreen();
-                } else {
-                  videoRef.current.requestFullscreen();
-                }
-              }
-            }}
-            title={t("player.fullscreen")}
-            className="p-2 rounded-xl hover:bg-[var(--line)] text-[var(--muted)] hover:text-[var(--text)] transition-colors"
-          >
-            <Maximize className="w-3.5 h-3.5" />
-          </button>
-        </div>
+          </>
+        )}
+        <button
+          type="button"
+          onClick={handleExportCurrentClip}
+          disabled={isExportingCurrent || !videoMetadata?.id}
+          aria-label={isExportingCurrent ? t("player.exporting") : t("player.exportClip")}
+          className={`${action} ml-auto border-[var(--line)] text-[var(--text)] hover:border-[var(--accent)] disabled:opacity-50`}
+        >
+          {isExportingCurrent ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+          <span className="sm:hidden">{isThai ? "ส่งออก" : "Export"}</span>
+          <span className="hidden sm:inline">{isExportingCurrent ? t("player.exporting") : t("player.exportClip")}</span>
+        </button>
       </div>
+      {exportFailed && (
+        <p role="alert" className="text-xs text-[var(--danger)]">
+          {isThai ? "ส่งออกคลิปไม่สำเร็จ ลองส่งออกอีกครั้ง" : "Could not export the clip. Try exporting again."}
+        </p>
+      )}
 
-      {/* Relevance / Anomaly Risk Heatmap Timeline */}
-      {showHeatmap && (
         <TimelineHeatmap
+          key={streamUrl}
+          showChart={showHeatmap && (heatmapData.length > 0 || hasClip || keyframeRecords.length > 0 || moments.length > 0)}
           heatmapData={heatmapData}
           heatmapLabel={heatmapLabel}
           heatmapTone={heatmapTone}
@@ -497,7 +530,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           onSeek={handleSeek}
           onBoundaryChange={onBoundaryChange}
         />
-      )}
 
       {/* Boundary Adjusted / Context Info */}
       {highlightInterval && (boundaryAdjusted || contextExpanded) && (
@@ -507,7 +539,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             <button
               type="button"
               onClick={onResetBoundary}
-              className="rounded-lg border border-[var(--line)] px-2 py-0.5 text-[11px] font-semibold hover:border-[var(--accent)] transition-colors"
+              className="min-h-11 rounded-lg border border-[var(--line)] px-2 py-0.5 text-[11px] font-semibold hover:border-[var(--accent)] transition-colors"
             >
               {t("player.resetBoundary")}
             </button>

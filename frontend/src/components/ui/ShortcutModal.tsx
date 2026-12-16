@@ -1,182 +1,140 @@
 "use client";
 
-import React, { useEffect } from "react";
-import { X, Command, Play, Film, FastForward } from "lucide-react";
-import { useLanguage, Language } from "@/lib/language";
+import { useEffect, useId, useRef } from "react";
+import { usePathname } from "next/navigation";
+import { Keyboard, X } from "lucide-react";
+import { useLanguage } from "@/lib/language";
 
 interface ShortcutModalProps {
   isOpen: boolean;
   onClose: () => void;
 }
 
-interface ShortcutItem {
-  keys: string[];
-  description: string;
-  category: "playback" | "navigation" | "studio";
+function Shortcut({ label, keys }: { label: string; keys: string[] }) {
+  return (
+    <div className="flex items-center justify-between gap-2 py-1.5">
+      <dt className="text-sm">{label}</dt>
+      <dd className="flex shrink-0 items-center gap-1 text-xs text-[var(--text-muted)]">
+        {keys.map((key, index) => (
+          <span key={key} className="inline-flex items-center gap-1">
+            {index > 0 && "/"}
+            <kbd className="min-w-7 rounded-md border border-[var(--line-strong)] bg-[var(--bg)] px-1.5 py-1 text-center font-mono font-semibold text-[var(--text)]">
+              {key}
+            </kbd>
+          </span>
+        ))}
+      </dd>
+    </div>
+  );
 }
 
-const SHORTCUTS_DATA: Record<Language, ShortcutItem[]> = {
-  th: [
-    { keys: ["Space"], description: "เล่น / หยุดเล่นชั่วคราว (Play / Pause)", category: "playback" },
-    { keys: ["J"], description: "ย้อนหลัง 5 วินาที", category: "playback" },
-    { keys: ["K"], description: "หยุดเล่นชั่วคราว", category: "playback" },
-    { keys: ["L"], description: "เดินหน้า 5 วินาที", category: "playback" },
-    { keys: [","], description: "ถอยหลัง 1 เฟรม", category: "playback" },
-    { keys: ["."], description: "เดินหน้า 1 เฟรม", category: "playback" },
-    { keys: ["R"], description: "สลับโหมดวนซ้ำช่วงเหตุการณ์ (A-B Moment Loop)", category: "playback" },
-    { keys: ["["], description: "กระโดดไปจุดเริ่มต้นเหตุการณ์ (t_start)", category: "navigation" },
-    { keys: ["]"], description: "กระโดดไปจุดสิ้นสุดเหตุการณ์ (t_end)", category: "navigation" },
-    { keys: ["Ctrl", "K"], description: "โฟกัสช่องค้นหาเหตุการณ์ด้วยภาษาธรรมชาติ", category: "navigation" },
-    { keys: ["/"], description: "โฟกัสช่องค้นหาด่วน", category: "navigation" },
-    { keys: ["T"], description: "สลับโหมด Cinema Theater Mode (เต็มหน้าต่าง)", category: "studio" },
-    { keys: ["?"], description: "เปิดหน้าต่างสรุปปุ่มลัดคีย์บอร์ดทั้งหมด", category: "studio" },
-  ],
-  en: [
-    { keys: ["Space"], description: "Play / Pause playback", category: "playback" },
-    { keys: ["J"], description: "Rewind 5 seconds", category: "playback" },
-    { keys: ["K"], description: "Pause playback", category: "playback" },
-    { keys: ["L"], description: "Fast-forward 5 seconds", category: "playback" },
-    { keys: [","], description: "Step backward 1 frame", category: "playback" },
-    { keys: ["."], description: "Step forward 1 frame", category: "playback" },
-    { keys: ["R"], description: "Toggle A-B Moment Looping", category: "playback" },
-    { keys: ["["], description: "Jump to start of current moment (t_start)", category: "navigation" },
-    { keys: ["]"], description: "Jump to end of current moment (t_end)", category: "navigation" },
-    { keys: ["Ctrl", "K"], description: "Focus Spotlight Natural Language Search", category: "navigation" },
-    { keys: ["/"], description: "Quick search focus", category: "navigation" },
-    { keys: ["T"], description: "Toggle Cinema Theater Mode (Full Width)", category: "studio" },
-    { keys: ["?"], description: "Open keyboard shortcuts cheat sheet", category: "studio" },
-  ],
-};
-
-export const ShortcutModal: React.FC<ShortcutModalProps> = ({ isOpen, onClose }) => {
-  const { language, t } = useLanguage();
-  const shortcuts = SHORTCUTS_DATA[language] || SHORTCUTS_DATA.th;
+export function ShortcutModal({ isOpen, onClose }: ShortcutModalProps) {
+  const th = useLanguage().language === "th";
+  const screening = usePathname()?.startsWith("/events");
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
 
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && isOpen) {
-        onClose();
+    const dialog = dialogRef.current;
+    if (!isOpen || !dialog) return;
+    const trigger = document.activeElement;
+    const previousOverflow = document.body.style.overflow;
+    dialog.showModal();
+    document.body.style.overflow = "hidden";
+    return () => {
+      dialog.close();
+      document.body.style.overflow = previousOverflow;
+      if (trigger instanceof HTMLElement && trigger.isConnected) {
+        trigger.focus({ preventScroll: true });
       }
     };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
+  const heading = "mb-1 text-sm font-semibold text-[var(--accent)]";
+  const rows = "divide-y divide-[var(--line)]";
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="app-panel border border-[var(--line)] rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-5 animate-in fade-in zoom-in-95 duration-200 bg-[var(--panel)] text-[var(--text)]">
-        {/* Modal Header */}
-        <div className="flex items-center justify-between border-b border-[var(--line)] pb-3">
-          <div className="flex items-center gap-2 text-[var(--accent)]">
-            <Command className="w-5 h-5" />
-            <h3 className="text-sm font-bold text-[var(--text)] tracking-wide">
-              {t("modal.shortcutsTitle")}
-            </h3>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1.5 rounded-lg hover:bg-[var(--line)]/50 text-[var(--muted)] hover:text-[var(--text)] transition-colors cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
-        {/* Shortcuts Grid */}
-        <div className="space-y-4 max-h-[60vh] overflow-y-auto pr-1">
-          {/* Playback Controls */}
-          <div>
-            <h4 className="text-[11px] font-mono font-bold text-[var(--accent)] uppercase tracking-wider mb-2 flex items-center gap-1.5">
-              <Play className="w-3 h-3" /> {t("modal.playbackSection")}
-            </h4>
-            <div className="space-y-1.5">
-              {shortcuts.filter((s) => s.category === "playback").map((s, idx) => (
-                <div
-                  key={idx}
-                  className="flex items-center justify-between p-2 rounded-xl bg-[var(--bg)] border border-[var(--line)] text-xs"
-                >
-                  <span className="text-[var(--text)]">{s.description}</span>
-                  <div className="flex items-center gap-1">
-                    {s.keys.map((k, kIdx) => (
-                      <kbd
-                        key={kIdx}
-                        className="px-2 py-0.5 rounded-md bg-[var(--panel)] text-[11px] font-mono font-bold text-[var(--text)] border border-[var(--line)] shadow-sm"
-                      >
-                        {k}
-                      </kbd>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* Navigation Controls */}
-          <div>
-            <h4 className="text-[11px] font-mono font-bold text-[var(--accent)] uppercase tracking-wider mb-2 flex items-center gap-1.5">
-              <FastForward className="w-3 h-3" /> {t("modal.navSection")}
-            </h4>
-            <div className="space-y-1.5">
-              {shortcuts.filter((s) => s.category === "navigation").map((s, idx) => (
-                <div
-                  key={idx}
-                  className="flex items-center justify-between p-2 rounded-xl bg-[var(--bg)] border border-[var(--line)] text-xs"
-                >
-                  <span className="text-[var(--text)]">{s.description}</span>
-                  <div className="flex items-center gap-1">
-                    {s.keys.map((k, kIdx) => (
-                      <kbd
-                        key={kIdx}
-                        className="px-2 py-0.5 rounded-md bg-[var(--panel)] text-[11px] font-mono font-bold text-[var(--text)] border border-[var(--line)] shadow-sm"
-                      >
-                        {k}
-                      </kbd>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* Studio Controls */}
-          <div>
-            <h4 className="text-[11px] font-mono font-bold text-emerald-600 dark:text-emerald-400 uppercase tracking-wider mb-2 flex items-center gap-1.5">
-              <Film className="w-3 h-3" /> {t("modal.studioSection")}
-            </h4>
-            <div className="space-y-1.5">
-              {shortcuts.filter((s) => s.category === "studio").map((s, idx) => (
-                <div
-                  key={idx}
-                  className="flex items-center justify-between p-2 rounded-xl bg-[var(--bg)] border border-[var(--line)] text-xs"
-                >
-                  <span className="text-[var(--text)]">{s.description}</span>
-                  <div className="flex items-center gap-1">
-                    {s.keys.map((k, kIdx) => (
-                      <kbd
-                        key={kIdx}
-                        className="px-2 py-0.5 rounded-md bg-[var(--panel)] text-[11px] font-mono font-bold text-[var(--text)] border border-[var(--line)] shadow-sm"
-                      >
-                        {k}
-                      </kbd>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-
-        {/* Footer */}
-        <div className="pt-2 text-center text-[11px] text-[var(--muted)] font-mono">
-          {language === "th" ? (
-            <>กด <kbd className="px-1.5 py-0.5 bg-[var(--bg)] rounded border border-[var(--line)]">ESC</kbd> เพื่อปิดหน้าต่าง</>
-          ) : (
-            <>Press <kbd className="px-1.5 py-0.5 bg-[var(--bg)] rounded border border-[var(--line)]">ESC</kbd> to close</>
-          )}
-        </div>
+    <dialog
+      ref={dialogRef}
+      aria-labelledby={titleId}
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+      onKeyDown={(event) => event.stopPropagation()}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+      className="app-panel fixed inset-0 m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-lg overflow-y-auto overscroll-contain rounded-2xl p-0 text-[var(--text)] shadow-2xl backdrop:bg-black/60 backdrop:backdrop-blur-sm"
+    >
+      <div className="sticky top-0 flex items-center gap-2 border-b border-[var(--line)] bg-[var(--panel)] py-2 pl-4 pr-2 sm:pl-6">
+        <Keyboard aria-hidden="true" className="size-5 shrink-0 text-[var(--accent)]" />
+        <h2 id={titleId} className="flex-1 text-base font-semibold">
+          {th ? "ปุ่มลัดบนแป้นพิมพ์" : "Keyboard shortcuts"}
+        </h2>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label={th ? "ปิดหน้าต่างปุ่มลัด" : "Close keyboard shortcuts"}
+          className="flex min-h-11 min-w-11 items-center justify-center gap-2 rounded-xl px-2 text-[var(--text-muted)] hover:bg-[var(--card-hover)] hover:text-[var(--text)]"
+        >
+          <kbd className="hidden font-mono text-xs sm:inline">Esc</kbd>
+          <X aria-hidden="true" className="size-5" />
+        </button>
       </div>
-    </div>
+
+      <div className="space-y-4 p-4 sm:px-6">
+        {!screening && (
+          <section>
+            <h3 className={heading}>{th ? "ค้นหาโมเมนต์" : "Moment search"}</h3>
+            <dl className={rows}>
+              <Shortcut label={th ? "ไปที่ช่องค้นหา" : "Focus search"} keys={["/", "Ctrl+K", "⌘K"]} />
+              <Shortcut label={th ? "ไปต้น / ท้ายช่วงที่เลือก" : "Jump to selected start / end"} keys={["[", "]"]} />
+              <Shortcut label={th ? "เปิดหรือปิดโหมดโรงภาพยนตร์" : "Toggle cinema mode"} keys={["T"]} />
+              <Shortcut label={th ? "เปิดหน้าต่างปุ่มลัด" : "Show shortcuts"} keys={["?"]} />
+            </dl>
+          </section>
+        )}
+
+        <section>
+          <h3 className={heading}>
+            {screening
+              ? (th ? "เมื่อโฟกัสปุ่มเลื่อนการแจ้งเตือนใต้เครื่องเล่น" : "With the alert navigator focused")
+              : (th ? "เมื่อโฟกัสแท็บผลลัพธ์" : "With a results tab focused")}
+          </h3>
+          <dl className={rows}>
+            <Shortcut
+              label={screening
+                ? (th ? "การแจ้งเตือนก่อนหน้า / ถัดไป" : "Previous / next alert")
+                : (th ? "แท็บก่อนหน้า / ถัดไป" : "Previous / next tab")}
+              keys={["←", "→"]}
+            />
+            <Shortcut
+              label={screening
+                ? (th ? "การแจ้งเตือนแรก / สุดท้าย" : "First / last alert")
+                : (th ? "แท็บแรก / สุดท้าย" : "First / last tab")}
+              keys={["Home", "End"]}
+            />
+          </dl>
+        </section>
+
+        <section>
+          <h3 className={heading}>{th ? "เมื่อเปิดวิดีโอ" : "With a video loaded"}</h3>
+          <dl className={rows}>
+            <Shortcut label={th ? "เล่น / หยุดชั่วคราว" : "Play / pause"} keys={["Space"]} />
+            <Shortcut label={th ? "ย้อนกลับ / เดินหน้า 5 วินาที" : "Back / forward 5 seconds"} keys={["J", "L"]} />
+            <Shortcut label={th ? "หยุดชั่วคราว" : "Pause"} keys={["K"]} />
+            <Shortcut label={th ? "ถอยหลัง / เดินหน้า 1 เฟรม" : "Previous / next frame"} keys={[",", "."]} />
+            <Shortcut label={th ? "เปิดหรือปิดการวนซ้ำช่วงที่เลือก" : "Toggle selected range loop"} keys={["R"]} />
+          </dl>
+          <p className="mt-2 text-xs leading-relaxed text-[var(--text-muted)]">
+            {th
+              ? "ใช้ปุ่มลัดตัวเดียวเมื่อไม่ได้พิมพ์ข้อความ ถ้าโฟกัสอยู่ที่ปุ่ม กด Space เพื่อกดปุ่มนั้น"
+              : "Use single-key shortcuts outside text fields. Space activates a focused button."}
+          </p>
+        </section>
+      </div>
+    </dialog>
   );
-};
+}

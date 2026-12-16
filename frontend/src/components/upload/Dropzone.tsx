@@ -9,7 +9,6 @@ import {
   Film,
   Cpu,
   Database,
-  Sparkles,
   Layers
 } from "lucide-react";
 import { apiClient } from "@/lib/api";
@@ -23,7 +22,7 @@ interface PipelineStage {
   id: string;
   name: string;
   desc: string;
-  icon: any;
+  icon: typeof Film;
 }
 
 const PIPELINE_STAGES: PipelineStage[] = [
@@ -34,7 +33,9 @@ const PIPELINE_STAGES: PipelineStage[] = [
 ];
 
 export const Dropzone: React.FC<DropzoneProps> = ({ onUploadSuccess }) => {
-  const { language, t } = useLanguage();
+  const { language } = useLanguage();
+  const thai = language === "th";
+  const [fileName, setFileName] = useState("");
   const [isDragging, setIsDragging] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -49,6 +50,9 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onUploadSuccess }) => {
   const wsRef = useRef<WebSocket | null>(null);
   const completionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const completedRef = useRef(false);
+
+  const requestRef = useRef(0);
+  const inFlightRef = useRef(false);
 
   const cleanUpListeners = () => {
     if (pollingRef.current) {
@@ -66,25 +70,31 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onUploadSuccess }) => {
   };
 
   useEffect(() => {
-    return () => cleanUpListeners();
+    return () => {
+      requestRef.current++;
+      inFlightRef.current = false;
+      cleanUpListeners();
+    };
   }, []);
 
   const updateProgressState = (data: any, videoId: string) => {
-    if (!data) return;
+    if (!data || completedRef.current) return;
 
     // 1. Check errors FIRST (upload.py sends progress=100 on error)
     const isError = data.stage === "error" || data.phase === "error";
     if (isError && !data.phase1_ready) {
+      requestRef.current++;
+      inFlightRef.current = false;
       cleanUpListeners();
-      setError(data.message || (language === "th" ? "ประมวลผลวิดีโอไม่สำเร็จ" : "Video ingestion failed."));
+      setError((typeof data.message === "string" && data.message) || (language === "th" ? "ประมวลผลวิดีโอไม่สำเร็จ" : "Video ingestion failed."));
       setIsUploading(false);
       return;
     }
 
-    if (typeof data.progress === "number") {
+    if (typeof data.progress === "number" && Number.isFinite(data.progress)) {
       setProgress((prev) => Math.max(prev, data.progress));
     }
-    if (data.message) {
+    if (typeof data.message === "string" && data.message) {
       setStatusMessage(data.message);
     }
     if (data.details) {
@@ -114,6 +124,7 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onUploadSuccess }) => {
       setCompletedStages(PIPELINE_STAGES.map((s) => s.id));
       cleanUpListeners();
       completionTimerRef.current = setTimeout(() => {
+        inFlightRef.current = false;
         setIsUploading(false);
         onUploadSuccess(videoId);
       }, 900);
@@ -121,25 +132,39 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onUploadSuccess }) => {
   };
 
   const handleFile = async (file: File) => {
+    // A second drop/change can arrive before React commits the busy UI.
+    if (inFlightRef.current) return;
+    if (!/\.(mp4|mkv|mov|webm|avi)$/i.test(file.name) || file.size === 0) {
+      setFileName(file.name);
+      setError(file.size === 0
+        ? (thai ? "ไฟล์นี้ว่างเปล่า โปรดเลือกวิดีโอไฟล์อื่น" : "This file is empty. Choose another video.")
+        : (thai ? "ไม่รองรับไฟล์นี้ โปรดเลือก MP4, MKV, MOV, WebM หรือ AVI" : "Choose an MP4, MKV, MOV, WebM, or AVI video."));
+      return;
+    }
+    inFlightRef.current = true;
     cleanUpListeners();
+    const request = ++requestRef.current;
     completedRef.current = false;
+    setFileName(file.name);
     setIsUploading(true);
-    setProgress(10);
+    setProgress(0);
     setStatusMessage(language === "th" ? "กำลังอัปโหลดไฟล์วิดีโอไปยังเซิร์ฟเวอร์..." : "Uploading video file to server...");
-    setCurrentStage("decoding");
+    setCurrentStage("uploading");
     setCompletedStages([]);
     setStageDetails({});
     setError(null);
 
     try {
       const res = await apiClient.uploadVideo(file);
+      // The dialog may have closed while the upload request was pending.
+      if (request !== requestRef.current) return;
       const videoId = res.video_id;
 
       // 1. Start Fast HTTP Status Polling (Every 600ms)
       pollingRef.current = setInterval(async () => {
         try {
           const status = await apiClient.getProgressStatus(videoId);
-          updateProgressState(status, videoId);
+          if (request === requestRef.current) updateProgressState(status, videoId);
         } catch (e) {
           console.debug("Status polling tick:", e);
         }
@@ -149,13 +174,19 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onUploadSuccess }) => {
       const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
       const wsProtocol = apiUrl.startsWith("https") ? "wss" : "ws";
       const wsUrl = `${wsProtocol}://${apiUrl.replace(/^https?:\/\//, "")}/api/v1/ws/progress/${videoId}`;
-      const ws = new WebSocket(wsUrl);
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(wsUrl);
+      } catch {
+        // HTTP polling remains active if the optional live connection is unavailable.
+        return;
+      }
       wsRef.current = ws;
 
       ws.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data);
-          updateProgressState(data, videoId);
+          if (request === requestRef.current) updateProgressState(data, videoId);
         } catch (e) {
           console.error("WS Parse error:", e);
         }
@@ -166,234 +197,149 @@ export const Dropzone: React.FC<DropzoneProps> = ({ onUploadSuccess }) => {
       };
 
     } catch (err: any) {
+      if (request !== requestRef.current) return;
+      inFlightRef.current = false;
       cleanUpListeners();
       const serverMsg = err?.response?.data?.detail;
       const isConnectionIssue = !err?.response || err?.code === "ERR_NETWORK" || err?.message?.includes("Network Error");
       setError(
-        serverMsg ||
+        (typeof serverMsg === "string" && serverMsg) ||
         (isConnectionIssue
-          ? "Backend is still initializing or unreachable. Please wait a few seconds and try uploading again."
-          : "Upload failed. Please check backend connection.")
+          ? (thai ? "ยังเชื่อมต่อระบบไม่ได้ ลองอีกครั้งในอีกสักครู่" : "Server unavailable. Wait a moment, then try again.")
+          : (thai ? "นำเข้าไม่สำเร็จ โปรดตรวจสอบการเชื่อมต่อแล้วลองใหม่" : "Upload failed. Check your connection and try again."))
       );
       setIsUploading(false);
     }
   };
 
-  return (
-    <div className="w-full bg-[var(--panel)] border border-[var(--line)] rounded-2xl p-6 space-y-5 text-[var(--text)]">
-      <div className="flex items-center justify-between">
-        <h3 className="text-base font-semibold text-[var(--text)] flex items-center gap-2">
-          <UploadCloud className="w-5 h-5 text-[var(--accent)]" />
-          {t("modal.uploadTitle")}
-        </h3>
-        <span className="text-xs text-[var(--muted)] font-mono">Progressive Two-Phase Engine</span>
-      </div>
+  const ready = completedRef.current && progress >= 100;
+  const percent = Math.min(100, Math.max(0, Math.round(progress)));
+  const label = ready
+    ? (thai ? "ค้นหาได้แล้ว" : "Ready to search")
+    : currentStage === "uploading"
+      ? (thai ? "กำลังอัปโหลด" : "Uploading")
+      : (thai ? "กำลังเตรียมวิดีโอให้ค้นหาได้" : "Preparing video for search");
 
+  return (
+    <div className="min-w-0 space-y-4 text-[var(--text)] [overflow-wrap:anywhere]">
       {!isUploading ? (
-        <div
-          onDragOver={(e) => {
-            e.preventDefault();
-            setIsDragging(true);
-          }}
-          onDragLeave={() => setIsDragging(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setIsDragging(false);
-            if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-              handleFile(e.dataTransfer.files[0]);
-            }
-          }}
-          onClick={() => fileInputRef.current?.click()}
-          className={`border-2 border-dashed rounded-2xl p-8 text-center cursor-pointer transition-all duration-200 ${
-            isDragging
-              ? "border-[var(--accent)] bg-[var(--accent)]/10 scale-[0.99]"
-              : "border-[var(--line)] hover:border-[var(--accent)] hover:bg-[var(--line)]/30"
-          }`}
-        >
+        <>
           <input
             ref={fileInputRef}
             type="file"
             accept="video/*,.mp4,.mkv,.mov,.webm,.avi"
             className="hidden"
             onChange={(e) => {
-              if (e.target.files && e.target.files[0]) {
-                handleFile(e.target.files[0]);
-              }
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (file) void handleFile(file);
             }}
           />
-
-          <div className="space-y-2">
-            <UploadCloud className="w-10 h-10 mx-auto text-[var(--muted)] group-hover:text-[var(--accent)] transition-colors" />
-            <p className="text-sm font-semibold text-[var(--text)]">
-              {language === "th" ? (
-                <>ลากและวางไฟล์วิดีโอที่นี่ หรือ <span className="text-[var(--accent)] underline">เลือกไฟล์จากเครื่อง</span></>
-              ) : (
-                <>Drag and drop video file here, or <span className="text-[var(--accent)] underline">browse files</span></>
-              )}
-            </p>
-            <p className="text-xs text-[var(--muted)]">
-              {language === "th" ? "รองรับ .mp4, .mkv, .mov, .webm (Full HD / 4K)" : "Supports .mp4, .mkv, .mov, .webm (Full HD / 4K)"}
-            </p>
-          </div>
-        </div>
-      ) : (
-        /* Real-Time Live Pipeline Tracker */
-        <div className="space-y-4 rounded-2xl bg-[var(--panel)] border border-[var(--line)] p-5">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Loader2 className="w-5 h-5 text-[var(--accent)] animate-spin" />
-              <span className="text-sm font-bold text-[var(--text)]">Live Ingestion Pipeline</span>
-            </div>
-            <span className="text-xs font-mono font-bold px-2.5 py-1 rounded-full bg-[var(--accent)]/10 border border-[var(--accent)]/30 text-[var(--accent)]">
-              {progress}% Completed
+          <button
+            type="button"
+            onDragOver={(event) => {
+              event.preventDefault();
+              setIsDragging(true);
+            }}
+            onDragLeave={() => setIsDragging(false)}
+            onDrop={(event) => {
+              event.preventDefault();
+              setIsDragging(false);
+              const file = event.dataTransfer.files[0];
+              if (file) void handleFile(file);
+            }}
+            onClick={() => fileInputRef.current?.click()}
+            className={`group flex w-full cursor-pointer flex-col items-center gap-3 rounded-xl border-2 border-dashed px-3 py-7 text-center transition-colors sm:py-10 [&>*]:pointer-events-none ${
+              isDragging
+                ? "border-[var(--accent)] bg-[var(--accent-subtle)]"
+                : "border-[var(--line-strong)] bg-[var(--bg)] hover:border-[var(--accent)]"
+            }`}
+          >
+            <UploadCloud aria-hidden="true" className="size-8 text-[var(--accent)]" />
+            <span className="text-sm font-medium">
+              {thai ? "ลากวิดีโอมาวางที่นี่ หรือ" : "Drop a video here or"}
             </span>
+            <span className="inline-flex min-h-11 items-center rounded-lg bg-[var(--accent)] px-5 text-sm font-semibold text-[var(--accent-text)] group-hover:bg-[var(--accent-hover)]">
+              {thai ? "เลือกไฟล์จากเครื่อง" : "Choose a video"}
+            </span>
+            <span className="text-xs text-[var(--text-muted)]">MP4 · MKV · MOV · WebM · AVI</span>
+          </button>
+        </>
+      ) : (
+        <div className="space-y-3">
+          <p className="text-sm font-medium">{fileName}</p>
+          <div className="flex items-center justify-between gap-3 text-sm font-semibold">
+            <span role="status" className="flex items-center gap-2">
+              {ready ? <CheckCircle2 aria-hidden="true" className="size-4 shrink-0 text-[var(--success)]" /> :
+                <Loader2 aria-hidden="true" className="size-4 shrink-0 animate-spin text-[var(--accent)]" />}
+              {label}
+            </span>
+            {percent > 0 && <span className="font-mono text-[var(--accent)]">{percent}%</span>}
           </div>
-
-          {/* Master Progress Bar */}
-          <div className="w-full bg-[var(--line)] rounded-full h-2.5 overflow-hidden">
+          <div
+            role="progressbar"
+            aria-label={label}
+            aria-valuenow={percent || undefined}
+            className="h-2 overflow-hidden rounded-full bg-[var(--line)]"
+          >
             <div
-              className="bg-[var(--accent)] h-2.5 rounded-full transition-all duration-300 shadow-sm"
-              style={{ width: `${Math.max(8, progress)}%` }}
+              className={`h-full rounded-full bg-[var(--accent)] transition-all ${percent ? "" : "animate-pulse"}`}
+              style={{ width: percent ? `${percent}%` : "100%" }}
             />
           </div>
-
-          {/* Current Action Banner */}
-          <div className="p-3 rounded-xl bg-[var(--bg)] border border-[var(--line)] text-xs text-[var(--text)] flex items-start gap-2.5">
-            <span className="w-2 h-2 rounded-full bg-[var(--accent)] mt-1 animate-pulse flex-shrink-0" />
-            <div className="space-y-0.5 flex-1">
-              <span className="font-semibold text-[var(--muted)]">
-                {language === "th" ? "ขั้นตอนปัจจุบัน: " : "Current Step: "}
-              </span>
-              <span className="text-[var(--accent)] font-medium">
-                {statusMessage || (language === "th" ? "กำลังประมวลผลไฟล์วิดีโอ..." : "Processing video file...")}
-              </span>
-            </div>
-          </div>
-
-          {/* Multi-Stage Pipeline Step Checklist */}
-          <div className="space-y-2 pt-1">
-            <p className="text-xs font-semibold text-[var(--muted)] uppercase tracking-wider">Pipeline Steps</p>
-            <div className="grid grid-cols-1 gap-2.5">
-              {PIPELINE_STAGES.map((stg) => {
-                const isDone = completedStages.includes(stg.id) || progress >= 100;
-                const isRunning = currentStage === stg.id && progress < 100;
-                const IconComponent = stg.icon;
-                const subPct = isRunning && stageDetails?.sub_percent !== undefined ? stageDetails.sub_percent : (isDone ? 100 : 0);
-
+          {statusMessage && !ready && (
+            <p className="text-sm text-[var(--text-muted)]">{statusMessage}</p>
+          )}
+          <details className="rounded-xl border border-[var(--line)] text-sm">
+            <summary className="cursor-pointer px-3 py-3 font-medium">
+              {thai ? "รายละเอียดการประมวลผล" : "Processing details"}
+            </summary>
+            <ol className="divide-y divide-[var(--line)] px-3">
+              {PIPELINE_STAGES.map(({ id, name, desc, icon: Icon }) => {
+                const done = completedStages.includes(id) || ready;
+                const active = currentStage === id && !done;
                 return (
-                  <div
-                    key={stg.id}
-                    className={`flex flex-col p-3 rounded-xl border text-xs transition-all ${
-                      isDone
-                        ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300"
-                        : isRunning
-                        ? "bg-[var(--accent)]/10 border-[var(--accent)] text-[var(--text)] shadow-sm"
-                        : "bg-[var(--bg)] border-[var(--line)] text-[var(--muted)]"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2.5">
-                        <div
-                          className={`w-7 h-7 rounded-lg flex items-center justify-center transition-colors ${
-                            isDone
-                              ? "bg-emerald-900/50 text-emerald-400"
-                              : isRunning
-                              ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/40"
-                              : "bg-surfaceBorder text-gray-600"
-                          }`}
-                        >
-                          <IconComponent className="w-4 h-4" />
-                        </div>
-                        <div>
-                          <p className={`font-semibold ${isRunning ? "text-cyan-200" : ""}`}>{stg.name}</p>
-                          <p className="text-[11px] text-gray-400">{stg.desc}</p>
-                        </div>
-                      </div>
-
-                      <div>
-                        {isDone ? (
-                          <span className="flex items-center gap-1 text-[11px] text-emerald-400 font-semibold bg-emerald-950/60 px-2 py-0.5 rounded-full border border-emerald-800/60">
-                            <CheckCircle2 className="w-3.5 h-3.5" /> 100% Ready
-                          </span>
-                        ) : isRunning ? (
-                          <span className="flex items-center gap-1.5 text-[11px] text-cyan-300 font-mono font-bold bg-cyan-900/60 px-2.5 py-0.5 rounded-full border border-cyan-600 shadow-sm animate-pulse">
-                            <Loader2 className="w-3 h-3 animate-spin" /> {subPct}% Active
-                          </span>
-                        ) : (
-                          <span className="text-[11px] text-gray-600">Pending</span>
-                        )}
-                      </div>
+                  <li key={id} className="flex items-start gap-2 py-3">
+                    <Icon aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-[var(--text-muted)]" />
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <p className="font-medium">{name}</p>
+                      <p className="text-xs text-[var(--text-muted)]">{desc}</p>
+                      {active && typeof stageDetails.sub_percent === "number" && (
+                        <p className="font-mono text-xs">{Math.round(stageDetails.sub_percent)}%</p>
+                      )}
                     </div>
-
-                    {/* Real-Time Sub-Progress Bar & Detail Badges for Active Stage */}
-                    {isRunning && (
-                      <div className="mt-2.5 pt-2 border-t border-cyan-800/30 space-y-1.5 animate-in fade-in duration-200">
-                        <div className="flex items-center justify-between text-[11px] font-mono">
-                          <span className="text-gray-300 flex items-center gap-1.5">
-                            {stg.id === "keyframe_ssim" && stageDetails?.scene_idx !== undefined && (
-                              <>🖼️ Keyframes: Scene <b className="text-cyan-300">{stageDetails.scene_idx}</b> / {stageDetails.total_scenes} ({stageDetails.frame_count || 0} frames)</>
-                            )}
-                            {stg.id === "siglip2_embedding" && stageDetails?.processed_frames !== undefined && (
-                              <>⚡ Encoded: <b className="text-cyan-300">{stageDetails.processed_frames}</b> / {stageDetails.total_frames} frames (Batch {stageDetails.batch}/{stageDetails.total_batches})</>
-                            )}
-                            {stg.id === "dense_visual_caption" && stageDetails?.scene_idx !== undefined && (
-                              <>🤖 Captioned: Scene <b className="text-cyan-300">{stageDetails.scene_idx}</b> / {stageDetails.total_scenes}</>
-                            )}
-                            {stg.id === "scene_detect" && (
-                              <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                                <span>
-                                  ✂️ {stageDetails?.current_sec !== undefined ? `${stageDetails.current_sec.toFixed(1)}s` : "0.0s"} / {stageDetails?.duration_sec !== undefined ? `${stageDetails.duration_sec.toFixed(1)}s` : "..."}
-                                </span>
-                                {stageDetails?.current_frame !== undefined && stageDetails?.total_frames !== undefined && (
-                                  <span className="text-gray-400">
-                                    ({stageDetails.current_frame.toLocaleString()} / {stageDetails.total_frames.toLocaleString()} frames)
-                                  </span>
-                                )}
-                                {stageDetails?.speed_fps !== undefined && stageDetails.speed_fps > 0 && (
-                                  <span className="text-emerald-400">⚡ {stageDetails.speed_fps} fps</span>
-                                )}
-                                {stageDetails?.cuts_found !== undefined && (
-                                  <span className="text-amber-300">
-                                    🎬 {stageDetails.cuts_found} {stageDetails.cuts_found === 1 ? "cut" : "cuts"}
-                                  </span>
-                                )}
-                              </span>
-                            )}
-                            {stg.id === "lancedb_commit" && stageDetails?.frame_count !== undefined && (
-                              <>💾 Indexing: {stageDetails.frame_count || 0} visual frames</>
-                            )}
-                          </span>
-                          <span className="text-cyan-400 font-bold">{subPct}%</span>
-                        </div>
-
-                        <div className="w-full bg-cyan-950/80 rounded-full h-1.5 overflow-hidden border border-cyan-800/50">
-                          <div
-                            className="bg-gradient-to-r from-cyan-500 to-indigo-400 h-1.5 rounded-full transition-all duration-200 shadow-sm"
-                            style={{ width: `${Math.max(4, subPct)}%` }}
-                          />
-                        </div>
-                      </div>
-                    )}
-                  </div>
+                    <span className={`text-xs ${active || done ? "text-[var(--accent)]" : "text-[var(--text-muted)]"}`}>
+                      {done ? (thai ? "เสร็จ" : "Done") : active ? (thai ? "กำลังทำ" : "Active") : (thai ? "รอ" : "Waiting")}
+                    </span>
+                  </li>
                 );
               })}
-            </div>
-            <div className="flex items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-[11px] text-[var(--text-muted)]">
-              <Sparkles className="w-3.5 h-3.5 text-[var(--accent)] flex-shrink-0" />
-              <span>
-                {language === "th"
-                  ? "หลังขั้นที่ 4 เสร็จสามารถค้นหาได้ทันที โดยระบบตรวจจับสิ่งผิดปกติ (d1-3B + Qwen3-VL-8B) จะทำงานต่อเบื้องหลังอัตโนมัติ"
-                  : "Instant search activates after step 4 while background anomaly triage (d1-3B + Qwen3-VL-8B) runs automatically."}
-              </span>
-            </div>
-          </div>
+            </ol>
+            {Object.entries(stageDetails).some(([, v]) => typeof v === "number") && (
+              <dl className="flex flex-wrap gap-2 border-t border-[var(--line)] p-3 text-xs text-[var(--text-muted)]">
+                {Object.entries(stageDetails).map(([key, value]) =>
+                  typeof value === "number" && Number.isFinite(value) ? (
+                    <div key={key} className="flex flex-wrap gap-1 rounded bg-[var(--bg)] px-2 py-1">
+                      <dt>{key.replace(/_/g, " ")}:</dt>
+                      <dd className="font-mono">{value.toLocaleString()}</dd>
+                    </div>
+                  ) : null
+                )}
+              </dl>
+            )}
+          </details>
+          <p className="text-xs leading-relaxed text-[var(--text-muted)]">
+            {thai ? "เริ่มค้นหาได้เมื่อสร้างดัชนีเสร็จ ระบบจะประมวลผลส่วนที่เหลือในเบื้องหลัง" : "Search becomes available after indexing. Other processing continues in the background."}
+          </p>
         </div>
       )}
-
       {error && (
-        <div role="alert" className="flex items-center gap-2 p-3 bg-red-500/10 border border-red-500/30 rounded-xl text-xs text-red-600 dark:text-red-300">
-          <AlertCircle className="w-4 h-4 flex-shrink-0" />
-          <span>{error}</span>
+        <div role="alert" className="flex items-start gap-2 rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-700 dark:text-red-300">
+          <AlertCircle aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+          <div className="min-w-0">
+            {fileName && <p className="font-semibold">{fileName}</p>}
+            <p>{error}</p>
+          </div>
         </div>
       )}
     </div>

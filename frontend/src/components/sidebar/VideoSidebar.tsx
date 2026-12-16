@@ -1,8 +1,9 @@
 "use client";
 
-import React, { useState, useMemo } from "react";
-import { Plus, Search, Folder, Video, Trash2, CheckCircle2, Clock } from "lucide-react";
-import { VideoMetadata } from "@/lib/types";
+import React, { useState, useMemo, useRef, useId, useEffect } from "react";
+import { Plus, Search, Folder, Video, Trash2, ChevronDown, CheckCircle2 } from "lucide-react";
+import type { VideoMetadata } from "@/lib/types";
+import { videoDetails } from "@/components/library/videoDetails";
 import { useLanguage } from "@/lib/language";
 
 interface VideoSidebarProps {
@@ -23,6 +24,15 @@ const CATEGORIES: { id: CategoryType; label: string; keywords: string[] }[] = [
   { id: "classroom", label: "ห้องเรียน", keywords: ["ห้องเรียน", "ห้อง", "classroom", "class", "people-detection", "room", "hub"] },
 ];
 
+const READY_PHASES = new Set(["phase1_ready", "phase2_ready", "phase2_complete", "phase3_complete", "caption_ready", "complete", "ready", "indexed"]);
+
+function getStatus(phase: string) {
+  if (READY_PHASES.has(phase)) return "ready";
+  if (["processing", "pending", "indexing"].includes(phase)) return "processing";
+  if (["error", "failed"].includes(phase)) return "error";
+  return "unknown";
+}
+
 export const VideoSidebar: React.FC<VideoSidebarProps> = ({
   videos,
   selectedVideo,
@@ -32,231 +42,239 @@ export const VideoSidebar: React.FC<VideoSidebarProps> = ({
 }) => {
   const [filterQuery, setFilterQuery] = useState("");
   const [selectedCategory, setSelectedCategory] = useState<CategoryType>("all");
-  const { t } = useLanguage();
+  const { language, t } = useLanguage();
+  const th = language === "th";
+  const [expanded, setExpanded] = useState(false);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const filterRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const activeRef = useRef<HTMLButtonElement>(null);
+  const panelId = useId();
+  const filterActive = !!filterQuery || selectedCategory !== "all";
 
-  const formatDuration = (secs?: number) => {
-    if (!secs) return "00:00";
-    const m = Math.floor(secs / 60);
-    const s = Math.floor(secs % 60);
-    return `${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}`;
+  const chooseVideo = (video: VideoMetadata) => {
+    if (video.id !== selectedVideo?.id) onSelectVideo(video);
+    if (toggleRef.current?.getClientRects().length) {
+      setExpanded(false);
+      toggleRef.current.focus();
+    }
   };
 
-  // Category counts
-  const categoryCounts = useMemo(() => {
-    const counts: Record<CategoryType, number> = {
-      all: videos.length,
-      gate: 0,
-      street: 0,
-      parking: 0,
-      classroom: 0,
+  const clearFilters = () => {
+    setFilterQuery("");
+    setSelectedCategory("all");
+    filterRef.current?.focus({ preventScroll: true });
+  };
+
+  useEffect(() => {
+    if (videos.length === 0) {
+      setFilterQuery("");
+      setSelectedCategory("all");
+    }
+  }, [videos.length]);
+
+  // Count only files matching the text query so the category menu predicts
+  // how many videos each option would actually show.
+  const { filteredVideos, categoryCounts, nameCounts } = useMemo(() => {
+    const query = filterQuery.trim().toLowerCase();
+    const categoryCounts: Record<CategoryType, number> = {
+      all: 0, gate: 0, street: 0, parking: 0, classroom: 0,
     };
-
-    videos.forEach((vid) => {
-      const name = (vid.filename || "").toLowerCase();
-      CATEGORIES.forEach((cat) => {
-        if (cat.id === "all") return;
-        if (cat.keywords.some((k) => name.includes(k.toLowerCase()))) {
-          counts[cat.id] += 1;
-        }
-      });
-    });
-
-    return counts;
-  }, [videos]);
-
-  // Status counts
-  const indexedCount = useMemo(
-    () => videos.filter((v) => v.ingestion_phase === "phase1_ready" || v.ingestion_phase === "caption_ready" || !v.ingestion_phase).length,
-    [videos]
-  );
-  const processingCount = useMemo(
-    () => videos.filter((v) => v.ingestion_phase === "processing" || v.ingestion_phase === "pending").length,
-    [videos]
-  );
-
-  // Filtered videos
-  const filteredVideos = useMemo(() => {
-    return videos.filter((vid) => {
-      const name = (vid.filename || "").toLowerCase();
-      // 1. Text filter
-      if (filterQuery.trim()) {
-        const q = filterQuery.toLowerCase().trim();
-        if (!name.includes(q)) return false;
+    const nameCounts = new Map<string, number>();
+    const filteredVideos = videos.filter((video) => {
+      const name = (video.filename || "").toLowerCase();
+      if (!name.includes(query)) return false;
+      nameCounts.set(name, (nameCounts.get(name) || 0) + 1);
+      let matches = false;
+      for (const { id, keywords } of CATEGORIES) {
+        if (id !== "all" && !keywords.some((keyword) => name.includes(keyword))) continue;
+        categoryCounts[id] += 1;
+        if (id === selectedCategory) matches = true;
       }
-      // 2. Category filter
-      if (selectedCategory !== "all") {
-        const cat = CATEGORIES.find((c) => c.id === selectedCategory);
-        if (cat && !cat.keywords.some((k) => name.includes(k.toLowerCase()))) {
-          return false;
-        }
-      }
-      return true;
+      return matches;
     });
+    return { filteredVideos, categoryCounts, nameCounts };
   }, [videos, filterQuery, selectedCategory]);
 
+  const indexedCount = filteredVideos.filter((v) => getStatus(v.ingestion_phase) === "ready").length;
+  const processingCount = filteredVideos.filter((v) => getStatus(v.ingestion_phase) === "processing").length;
+  const selectionHidden = filterActive && selectedVideo && !filteredVideos.some((v) => v.id === selectedVideo.id);
+
+  useEffect(() => {
+    if (filterActive && listRef.current) listRef.current.scrollTop = 0;
+  }, [filterActive, filterQuery, selectedCategory]);
+
+  useEffect(() => {
+    // Reveal a selection made elsewhere without scrolling the entire page.
+    const list = listRef.current;
+    const active = activeRef.current;
+    if (!list || !active) return;
+    const bounds = list.getBoundingClientRect();
+    const row = active.getBoundingClientRect();
+    if (row.top < bounds.top) list.scrollTop -= bounds.top - row.top + 4;
+    else if (row.bottom > bounds.bottom) list.scrollTop += row.bottom - bounds.bottom + 4;
+  }, [selectedVideo?.id, expanded, filterActive]);
+
   return (
-    <aside className="flex h-full w-full flex-col gap-3.5 rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-3.5 shadow-sm transition-colors lg:w-[280px] lg:flex-shrink-0">
-      {/* 1. Header & Add Video Button */}
+    <aside aria-label={t("sidebar.title")} className="w-full min-w-0 rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-3 text-[var(--text)] shadow-sm xl:w-[280px] xl:shrink-0">
       <div className="flex items-center justify-between gap-2">
-        <h2 className="text-sm font-bold text-[var(--text)]">{t("sidebar.title")}</h2>
+        <h2 className="hidden items-center gap-2 text-sm font-bold xl:flex">
+          {t("sidebar.title")}
+          <span className="font-mono text-xs font-medium text-[var(--text-muted)]">{videos.length}</span>
+        </h2>
+        <button
+          ref={toggleRef}
+          type="button"
+          aria-expanded={expanded}
+          aria-controls={panelId}
+          onClick={() => setExpanded(!expanded)}
+          className="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-lg text-left xl:hidden"
+        >
+          <ChevronDown aria-hidden="true" className={`h-4 w-4 shrink-0 transition-transform ${expanded ? "rotate-180" : ""}`} />
+          <span className="min-w-0">
+            <span className="block text-sm font-semibold">{t("sidebar.title")} ({videos.length})</span>
+            {selectedVideo && <span className="block truncate text-xs text-[var(--text-muted)]">{selectedVideo.filename}</span>}
+          </span>
+        </button>
         <button
           type="button"
           onClick={onOpenUpload}
-          className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1.5 text-xs font-semibold text-[var(--accent-text)] shadow-sm transition-opacity hover:opacity-90"
+          className="inline-flex min-h-11 shrink-0 items-center justify-center gap-1 rounded-lg bg-[var(--accent)] px-3 text-xs font-semibold text-[var(--accent-text)] hover:bg-[var(--accent-hover)] xl:min-h-9 xl:px-2.5"
         >
-          <Plus className="h-3.5 w-3.5" />
-          <span>{t("sidebar.import")}</span>
+          <Plus aria-hidden="true" className="h-4 w-4" />
+          {t("sidebar.import")}
         </button>
       </div>
 
-      {/* 2. Search / Filter Input */}
-      <div className="space-y-1">
-        <label htmlFor="sidebar-filter-input" className="text-[11px] font-medium text-[var(--text-muted)]">
-          {t("sidebar.filterLabel")}
-        </label>
-        <div className="relative">
-          <input
-            id="sidebar-filter-input"
-            type="text"
-            value={filterQuery}
-            onChange={(e) => setFilterQuery(e.target.value)}
-            placeholder={t("sidebar.searchPlaceholder")}
-            className="w-full rounded-lg border border-[var(--line)] bg-[var(--bg)] py-1.5 pl-8 pr-2.5 text-xs text-[var(--text)] placeholder-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
-          />
-          <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--text-muted)]" />
-        </div>
-      </div>
-
-      {/* 3. Folders / Cameras List */}
-      <div className="space-y-1">
-        <p className="text-[11px] font-medium text-[var(--text-muted)]">{t("sidebar.folders")}</p>
-        <div className="space-y-0.5">
-          {CATEGORIES.map((cat) => {
-            const count = categoryCounts[cat.id];
-            const isActive = selectedCategory === cat.id;
-            return (
-              <button
-                key={cat.id}
-                type="button"
-                onClick={() => setSelectedCategory(cat.id)}
-                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
-                  isActive
-                    ? "bg-[var(--accent-subtle)] font-semibold text-[var(--accent)]"
-                    : "text-[var(--text)] hover:bg-[var(--card-hover)]"
-                }`}
-              >
-                <div className="flex items-center gap-2 truncate">
-                  <Folder className={`h-3.5 w-3.5 ${isActive ? "text-[var(--accent)] fill-current/20" : "text-[var(--text-muted)]"}`} />
-                  <span className="truncate">{t(`sidebar.cat.${cat.id}`, cat.label)}</span>
-                </div>
-                <span className={`text-[10px] font-mono ${isActive ? "text-[var(--accent)]" : "text-[var(--text-muted)]"}`}>
-                  {count}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* 4. Status Indicator Summary */}
-      <div className="space-y-1">
-        <p className="text-[11px] font-medium text-[var(--text-muted)]">{t("sidebar.status")}</p>
-        <div className="flex flex-wrap items-center gap-2 text-[11px]">
-          <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
-            <span className="h-2 w-2 rounded-full bg-emerald-500" />
-            <span>{t("sidebar.indexed")} {indexedCount}</span>
-          </span>
-          {processingCount > 0 && (
-            <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400">
-              <span className="h-2 w-2 rounded-full bg-amber-500 animate-pulse" />
-              <span>{t("sidebar.processing")} {processingCount}</span>
-            </span>
-          )}
-        </div>
-      </div>
-
-      {/* 5. Video Items List */}
-      <div className="flex min-h-0 flex-1 flex-col space-y-1">
-        <div className="flex items-center justify-between">
-          <p className="text-[11px] font-medium text-[var(--text-muted)]">
-            {t("sidebar.videos")} ({filteredVideos.length})
+      <div id={panelId} className={`${expanded ? "flex" : "hidden"} mt-3 min-w-0 flex-col gap-3 xl:flex`}>
+        {videos.length === 0 ? (
+          <p className="rounded-xl border border-dashed border-[var(--line-strong)] p-4 text-center text-sm leading-relaxed text-[var(--text-muted)]">
+            {th ? "นำเข้าวิดีโอแรกเพื่อเริ่มค้นหาช่วงเวลา" : "Import your first video to start finding moments."}
           </p>
-        </div>
-
-        <div className="flex-1 space-y-1.5 overflow-y-auto pr-1">
-          {filteredVideos.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-[var(--line)] p-4 text-center text-xs text-[var(--text-muted)]">
-              {t("sidebar.noVideos")}
+        ) : (
+          <>
+            <div className="relative">
+              <input
+                ref={filterRef}
+                id="sidebar-filter-input"
+                type="search"
+                aria-label={th ? "กรองตามชื่อไฟล์" : "Filter by filename"}
+                value={filterQuery}
+                onChange={(e) => setFilterQuery(e.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key !== "Escape" || event.nativeEvent.isComposing || !filterActive) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  clearFilters();
+                }}
+                placeholder={t("sidebar.searchPlaceholder")}
+                className="min-h-11 w-full rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] pl-9 pr-2.5 text-base placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] xl:min-h-10 xl:text-sm"
+              />
+              <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
             </div>
-          ) : (
-            filteredVideos.map((vid) => {
-              const isSelected = selectedVideo?.id === vid.id;
-              const isProcessing = vid.ingestion_phase === "processing" || vid.ingestion_phase === "pending";
+            <div className="flex items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--panel-elevated)] px-2.5">
+              <Folder aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+              <select
+                value={selectedCategory}
+                aria-label={th ? "หมวดหมู่จากชื่อไฟล์" : "Category based on filename"}
+                onChange={(e) => setSelectedCategory(e.target.value as CategoryType)}
+                className="min-h-11 w-full min-w-0 bg-[var(--panel-elevated)] text-base font-medium xl:min-h-10 xl:text-sm"
+              >
+                {CATEGORIES.map((cat) => (
+                  <option key={cat.id} value={cat.id}>
+                    {t(`sidebar.cat.${cat.id}`, cat.label)} ({categoryCounts[cat.id]})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-muted)]">
+              <span>{th ? "ค้นหาได้" : "Indexed"} {indexedCount}</span>
+              {processingCount > 0 && <span>{t("sidebar.processing")} {processingCount}</span>}
+            </div>
 
-              return (
-                <div
-                  key={vid.id}
-                  onClick={() => onSelectVideo(vid)}
-                  className={`group relative flex cursor-pointer items-start gap-2.5 rounded-xl border p-2.5 transition-all ${
-                    isSelected
-                      ? "border-[var(--accent)] bg-[var(--accent-subtle)] shadow-sm"
-                      : "border-[var(--line)] bg-[var(--card-bg)] hover:bg-[var(--card-hover)]"
-                  }`}
+            <div className="flex flex-wrap items-center justify-between gap-1 border-t border-[var(--line)] pt-2 text-xs">
+              <span role="status" className="font-medium">
+                {t("sidebar.videos")} ({filteredVideos.length}{filterActive ? ` / ${videos.length}` : ""})
+              </span>
+              {filterActive && (
+                <button
+                  type="button"
+                  className="min-h-9 rounded-lg px-1.5 font-medium text-[var(--accent)] hover:underline"
+                  onClick={clearFilters}
                 >
+                  {th ? "ล้างตัวกรอง" : "Clear filters"}
+                </button>
+              )}
+            </div>
+
+            {selectionHidden && (
+              <p className="rounded-lg bg-[var(--accent-subtle)] px-3 py-2 text-xs leading-relaxed">
+                {th ? "วิดีโอที่เลือกอยู่นอกตัวกรอง" : "Selected video is outside these filters"}
+                <bdi className="block truncate font-semibold" title={selectedVideo.filename}>{selectedVideo.filename}</bdi>
+              </p>
+            )}
+
+            <div ref={listRef} className="max-h-[42dvh] space-y-1.5 overflow-y-auto overscroll-contain p-1 xl:max-h-[max(16rem,calc(100dvh-22rem))]">
+              {filteredVideos.length === 0 && (
+                <p className="rounded-xl border border-dashed border-[var(--line)] p-4 text-center text-sm text-[var(--text-muted)]">{t("sidebar.noVideos")}</p>
+              )}
+              {filteredVideos.map((vid) => {
+                const isSelected = selectedVideo?.id === vid.id;
+                const status = getStatus(vid.ingestion_phase);
+                const metadata = videoDetails(vid);
+                const duplicate = (nameCounts.get((vid.filename || "").toLowerCase()) || 0) > 1;
+                const label = duplicate ? `${vid.filename} · ID: ${vid.id}` : vid.filename;
+                return (
                   <div
-                    className={`mt-0.5 flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-lg border ${
-                      isSelected
-                        ? "border-[var(--accent)] bg-[var(--panel)] text-[var(--accent)]"
-                        : "border-[var(--line)] bg-[var(--bg)] text-[var(--text-muted)]"
-                    }`}
+                    key={vid.id}
+                    className={`flex items-center rounded-xl border transition-colors ${isSelected
+                      ? "border-[var(--accent)] bg-[var(--accent-subtle)]"
+                      : "border-[var(--line)] bg-[var(--card-bg)] hover:bg-[var(--card-hover)]"}`}
                   >
-                    <Video className="h-3.5 w-3.5" />
-                  </div>
-
-                  <div className="min-w-0 flex-1">
-                    <p
-                      className={`truncate text-xs font-medium ${
-                        isSelected ? "font-semibold text-[var(--accent)]" : "text-[var(--text)]"
-                      }`}
-                      title={vid.filename}
+                    <button
+                      type="button"
+                      ref={isSelected ? activeRef : undefined}
+                      aria-current={isSelected ? "true" : undefined}
+                      onClick={() => chooseVideo(vid)}
+                      title={label}
+                      className="flex min-w-0 flex-1 items-start gap-2 rounded-lg py-2.5 pl-2.5 text-left"
                     >
-                      {vid.filename}
-                    </p>
-                    <p className="mt-0.5 text-[10px] font-mono text-[var(--text-muted)]">
-                      {formatDuration(vid.duration_sec)} · {Math.round(vid.fps || 25)} fps · {vid.resolution || "1080p"}
-                    </p>
-                    <div className="mt-1 flex items-center gap-1.5 text-[10px]">
-                      {isProcessing ? (
-                        <span className="inline-flex items-center gap-1 font-mono text-amber-600 dark:text-amber-400">
-                          <span className="h-1.5 w-1.5 rounded-full bg-amber-500 animate-pulse" />
-                          <span>{t("sidebar.processing")}</span>
+                      {isSelected
+                        ? <CheckCircle2 aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent)]" />
+                        : <Video aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-[var(--text-muted)]" />}
+                      <span className="min-w-0 flex-1">
+                        <span className={`block truncate text-sm font-semibold ${isSelected ? "text-[var(--accent)]" : ""}`}>{vid.filename}</span>
+                        {duplicate && <span className="block truncate font-mono text-[11px] text-[var(--text-muted)]">ID: {vid.id}</span>}
+                        {metadata && <span className="block text-pretty text-[11px] tabular-nums leading-5 text-[var(--text-muted)] [overflow-wrap:anywhere]">{metadata}</span>}
+                        <span className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
+                          <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${status === "ready" ? "bg-[var(--success)]" : status === "processing" ? "bg-[var(--warning)]" : status === "error" ? "bg-[var(--danger)]" : "bg-[var(--text-muted)]"}`} />
+                          {status === "ready" ? (th ? "ค้นหาได้" : t("sidebar.indexed"))
+                            : status === "processing" ? t("sidebar.processing")
+                            : status === "error" ? (th ? "ประมวลผลไม่สำเร็จ" : "Processing failed")
+                            : (th ? "ไม่ทราบสถานะ" : "Status unknown")}
                         </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 font-mono text-emerald-600 dark:text-emerald-400">
-                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                          <span>{t("sidebar.indexed")}</span>
-                        </span>
-                      )}
-                    </div>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-haspopup="dialog"
+                      onClick={(event) => {
+                        // Safari doesn’t focus buttons on pointer clicks by default.
+                        event.currentTarget.focus({ preventScroll: true });
+                        onRequestDelete(vid);
+                      }}
+                      className="mx-0.5 grid h-11 w-11 shrink-0 place-items-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-rose-500/10 hover:text-[var(--danger)] xl:h-9 xl:w-9"
+                      aria-label={`${t("sidebar.delete")} ${label}`}
+                      title={`${t("sidebar.delete")} ${label}`}
+                    >
+                      <Trash2 aria-hidden="true" className="h-4 w-4" />
+                    </button>
                   </div>
-
-                  {/* Delete Button */}
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onRequestDelete(vid);
-                    }}
-                    className="absolute right-2 top-2 rounded p-1 text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-rose-500/20 hover:text-rose-500 group-hover:opacity-100"
-                    title={`${t("sidebar.delete")} "${vid.filename}"`}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              );
-            })
-          )}
-        </div>
+                );
+              })}
+            </div>
+          </>
+        )}
       </div>
     </aside>
   );

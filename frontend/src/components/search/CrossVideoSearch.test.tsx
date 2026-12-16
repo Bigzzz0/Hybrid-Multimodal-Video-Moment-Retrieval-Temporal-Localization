@@ -88,9 +88,10 @@ describe("cross-video search UI contract", () => {
             filepath: "/tmp/hallway_a.mp4",
             duration_sec: 20,
             fps: 25,
-            width: 1280,
-            height: 720,
-            status: "indexed",
+            resolution: "1280x720",
+            total_frames: 500,
+            ingestion_phase: "phase1_ready",
+            created_at: "2026-01-01T00:00:00Z",
           }}
           searchQuery="person running"
           hasSearched

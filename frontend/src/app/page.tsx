@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useRef, useMemo } from "react";
-import { X } from "lucide-react";
+import { ArrowDown, Film, Loader2, Plus } from "lucide-react";
 import { MomentItem, SearchResponse } from "@/lib/types";
 import { apiClient } from "@/lib/api";
 import { AppHeader } from "@/components/layout/AppHeader";
@@ -10,22 +10,27 @@ import { SearchSection } from "@/components/search/SearchSection";
 import { SearchWarningBanner } from "@/components/search/SearchWarningBanner";
 import { VideoPlayer } from "@/components/player/VideoPlayer";
 import { ResultsPanel } from "@/components/results/ResultsPanel";
-import { Dropzone } from "@/components/upload/Dropzone";
+import { UploadModal } from "@/components/upload/UploadModal";
 import { DeleteVideoModal } from "@/components/library/DeleteVideoModal";
 import { DevPanel } from "@/components/dev/DevPanel";
 import { ShortcutModal } from "@/components/ui/ShortcutModal";
+import { useLanguage } from "@/lib/language";
 import { momentIdentity, uniqueWarnings } from "@/lib/ui";
 import { useCaptionStatus, useVideoWorkspace } from "@/lib/useVideoWorkspace";
 
 const RECENT_QUERIES_KEY = "videomoment_recent_queries";
 
 export default function DashboardPage() {
+  const { language } = useLanguage();
+  const isThai = language === "th";
   const [searchQuery, setSearchQuery] = useState("");
+  const [submittedQuery, setSubmittedQuery] = useState("");
   const [searchProfile, setSearchProfile] = useState<"fast" | "accurate">("fast");
   const [searchScope, setSearchScope] = useState<"video" | "all">("video");
   const [isSearching, setIsSearching] = useState(false);
   const [searchResult, setSearchResult] = useState<SearchResponse | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
+  const [didCancelSearch, setDidCancelSearch] = useState(false);
   const [recentQueries, setRecentQueries] = useState<string[]>([]);
   const [seekTime, setSeekTime] = useState<number | null>(null);
   const [seekSeq, setSeekSeq] = useState(0);
@@ -49,6 +54,9 @@ export default function DashboardPage() {
   const clearSearchState = () => {
     searchAbortRef.current?.abort();
     searchRequestIdRef.current += 1;
+    setIsSearching(false);
+    setDidCancelSearch(false);
+    setSubmittedQuery("");
     setSearchResult(null);
     setSearchError(null);
     setHighlightInterval(null);
@@ -107,16 +115,21 @@ export default function DashboardPage() {
   // Global Keyboard Shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       const activeEl = document.activeElement;
+      if (activeEl?.closest('[role="dialog"], dialog[open]')) return;
       const isInput =
         activeEl?.tagName === "INPUT" ||
         activeEl?.tagName === "TEXTAREA" ||
+        activeEl?.tagName === "SELECT" ||
         (activeEl as HTMLElement)?.isContentEditable;
+      const isSearchShortcut =
+        (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k";
 
-      if ((e.ctrlKey && e.key === "k") || (e.key === "/" && !isInput)) {
+      if (isSearchShortcut || (e.key === "/" && !isInput && !e.ctrlKey && !e.metaKey && !e.altKey)) {
         e.preventDefault();
         searchInputRef.current?.focus();
-      } else if (!isInput) {
+      } else if (!isInput && !e.ctrlKey && !e.metaKey && !e.altKey) {
         if (e.key === "t" || e.key === "T") {
           e.preventDefault();
           setIsCinemaMode((prev) => !prev);
@@ -158,11 +171,11 @@ export default function DashboardPage() {
 
     const videoId = workspace.selectedVideo?.id || "";
     if (searchScope === "video" && !videoId) {
-      setSearchError("กรุณาเลือกวิดีโอก่อนค้นหา");
+      setSearchError(isThai ? "กรุณาเลือกวิดีโอก่อนค้นหา" : "Select a video before searching.");
       return;
     }
     if (searchScope === "all" && workspace.videos.length === 0) {
-      setSearchError("กรุณานำเข้าวิดีโอก่อนค้นหา");
+      setSearchError(isThai ? "กรุณานำเข้าวิดีโอก่อนค้นหา" : "Import a video before searching.");
       return;
     }
 
@@ -171,6 +184,8 @@ export default function DashboardPage() {
     const requestId = ++searchRequestIdRef.current;
     const controller = new AbortController();
     searchAbortRef.current = controller;
+    setSubmittedQuery(q);
+    setDidCancelSearch(false);
     setIsSearching(true);
     setSearchError(null);
     setSearchResult(null);
@@ -207,10 +222,16 @@ export default function DashboardPage() {
       console.error("Search failed:", err);
       const detail = err?.response?.data?.detail;
       const message = typeof detail === "string" ? detail : detail?.message;
-      setSearchError(message || "ค้นหาไม่สำเร็จ กรุณาลองใหม่อีกครั้ง");
+      setSearchError(message || (isThai ? "ค้นหาไม่สำเร็จ กรุณาลองใหม่อีกครั้ง" : "Search failed. Try again."));
     } finally {
       if (requestId === searchRequestIdRef.current) setIsSearching(false);
     }
+  };
+
+  const handleCancelSearch = () => {
+    clearSearchState();
+    setDidCancelSearch(true);
+    searchInputRef.current?.focus();
   };
 
   const handleSelectMoment = (m: MomentItem) => {
@@ -291,8 +312,8 @@ export default function DashboardPage() {
         activeVideoId={workspace.selectedVideo?.id}
       />
 
-      {/* 2. Main 3-Column Responsive Layout */}
-      <main className="flex-1 w-full max-w-[1680px] mx-auto p-3 sm:p-4 md:p-5 flex flex-col lg:flex-row gap-4 items-start">
+      {/* Search spans the player and results; the library remains a separate rail. */}
+      <main className="flex-1 w-full max-w-[1680px] mx-auto p-3 sm:p-4 md:p-5 flex flex-col xl:flex-row gap-4 items-start">
         {/* Left Column: Video Library Sidebar */}
         {!isCinemaMode && (
           <VideoSidebar
@@ -328,10 +349,48 @@ export default function DashboardPage() {
             onCancelCaptions={() => void triggerCancel()}
           />
 
+          {isSearching && (
+            <div className="app-panel flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line)] px-4 py-2">
+              <div role="status" className="flex min-w-0 items-center gap-2 text-sm text-[var(--text-muted)]">
+                <Loader2 aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--accent)] motion-safe:animate-spin" />
+                <span className="break-words">{isThai ? "กำลังค้นหาช่วงวิดีโอ…" : "Finding matching moments…"}</span>
+              </div>
+              <button type="button" onClick={handleCancelSearch} className="min-h-10 rounded-lg border border-[var(--line)] px-3 text-sm font-semibold text-[var(--text)] hover:bg-[var(--accent-subtle)]">
+                {isThai ? "ยกเลิกการค้นหา" : "Cancel search"}
+              </button>
+            </div>
+          )}
+          {didCancelSearch && (
+            <p role="status" className="px-1 text-sm text-[var(--text-muted)]">
+              {isThai ? "ยกเลิกแล้ว แก้คำค้นแล้วลองใหม่ได้" : "Search canceled. Edit the query and try again."}
+            </p>
+          )}
+
           {searchError && (
-            <div className="text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-700/40 rounded-xl px-4 py-3">
+            <div role="alert" className="text-sm text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-700/40 rounded-xl px-4 py-3">
               {searchError}
             </div>
+          )}
+
+          {!isCinemaMode && searchResult && !searchResult.moments?.length && (
+            <div className="app-panel flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line)] px-4 py-2 min-[1360px]:hidden">
+              <span role="status" className="text-sm text-[var(--text-muted)]">
+                {isThai ? "ไม่พบช่วงที่ตรงกับคำค้นนี้" : "No close matches for this query."}
+              </span>
+              <button type="button" onClick={() => searchInputRef.current?.focus()} className="min-h-10 rounded-lg border border-[var(--line)] px-3 text-sm font-semibold text-[var(--accent)] hover:bg-[var(--accent-subtle)]">
+                {isThai ? "แก้คำค้น" : "Edit query"}
+              </button>
+            </div>
+          )}
+
+          {!isCinemaMode && !!searchResult?.moments?.length && (
+            <a
+              href="#search-results"
+              className="inline-flex min-h-11 items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--panel)] px-4 text-sm font-semibold text-[var(--accent)] hover:bg-[var(--accent-subtle)] min-[1360px]:hidden"
+            >
+              <span>{isThai ? `ดูผลการค้นหา ${searchResult.moments.length} ช่วง` : `View results (${searchResult.moments.length})`}</span>
+              <ArrowDown aria-hidden="true" className="h-4 w-4 shrink-0" />
+            </a>
           )}
 
           {mappedWarnings.length > 0 && (
@@ -341,83 +400,82 @@ export default function DashboardPage() {
             />
           )}
 
-          {/* Video Studio Player */}
-          {workspace.selectedVideo ? (
-            <VideoPlayer
-              streamUrl={apiClient.getVideoStreamUrl(workspace.selectedVideo.id)}
-              duration={workspace.selectedVideo.duration_sec}
-              seekTime={seekTime}
-              seekSeq={seekSeq}
-              highlightInterval={highlightInterval}
-              heatmapData={activeHeatmap}
-              moments={activeVideoMoments}
-              keyframeRecords={workspace.keyframeRecords}
-              fps={workspace.selectedVideo.fps || 25}
-              isCinemaMode={isCinemaMode}
-              onToggleCinemaMode={() => setIsCinemaMode(!isCinemaMode)}
-              onBoundaryChange={handleBoundaryChange}
-              boundaryAdjusted={isBoundaryAdjusted}
-              contextExpanded={isContextExpanded}
-              onResetBoundary={handleResetBoundary}
-              groundingEvidence={activeMoment?.grounding_evidence || []}
-              videoMetadata={workspace.selectedVideo}
-              activeMoment={activeMoment}
-              searchQuery={searchQuery}
-            />
-          ) : (
-            <div className="aspect-video app-panel rounded-2xl flex items-center justify-center text-[var(--muted)] border border-[var(--line)]">
-              <div className="text-center space-y-2 p-6">
-                <p className="text-sm font-semibold text-[var(--text)]">ยังไม่ได้เลือกวิดีโอ</p>
-                <p className="text-xs">เลือกวิดีโอจากคลังทางซ้าย หรือคลิก &quot;+ นำเข้าวิดีโอ&quot; เพื่อเริ่มต้น</p>
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Right Column: Results Panel (Moments Cards, Scene Captions & Video-RAG AI) */}
-        {!isCinemaMode && (
-          <ResultsPanel
-            moments={searchResult?.moments || []}
-            selectedVideo={workspace.selectedVideo}
-            searchQuery={searchQuery}
-            hasSearched={searchResult !== null}
-            searchScope={searchResult?.scope ?? searchScope}
-            searchedVideosCount={searchResult?.searched_videos_count}
-            activeMoment={activeMoment}
-            onSelectMoment={handleSelectMoment}
-            onExpandContext={handleExpandContext}
-            onSeekToTimestamp={handleSeekFromQA}
-            onSearchWithQuery={(q) => {
-              setSearchQuery(q);
-              void handleSearch(q);
-            }}
-          />
-        )}
-      </main>
-
-      {/* Video Upload Modal */}
-      {workspace.showUploadModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="app-panel border border-[var(--line)] rounded-2xl max-w-2xl w-full p-6 shadow-2xl space-y-4 animate-in fade-in zoom-in-95 duration-200">
-            <div className="flex items-center justify-between pb-2 border-b border-[var(--line)]">
-              <h3 className="text-base font-bold text-[var(--text)]">นำเข้าวิดีโอเข้าสู่คลัง</h3>
-              <button
-                type="button"
-                onClick={() => workspace.setShowUploadModal(false)}
-                className="p-1.5 rounded-lg text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--line)]/50 transition-colors"
-              >
-                <X className="w-5 h-5" />
-              </button>
+          <div className={isCinemaMode ? "min-w-0" : "grid min-w-0 items-start gap-4 min-[1360px]:grid-cols-[minmax(0,1fr)_minmax(20rem,24rem)]"}>
+            <div id="clip-player" tabIndex={-1} className="min-w-0 scroll-mt-4">
+              {workspace.selectedVideo ? (
+                <VideoPlayer
+                  streamUrl={apiClient.getVideoStreamUrl(workspace.selectedVideo.id)}
+                  duration={workspace.selectedVideo.duration_sec}
+                  seekTime={seekTime}
+                  seekSeq={seekSeq}
+                  highlightInterval={highlightInterval}
+                  heatmapData={activeHeatmap}
+                  moments={activeVideoMoments}
+                  keyframeRecords={workspace.keyframeRecords}
+                  fps={workspace.selectedVideo.fps || 25}
+                  isCinemaMode={isCinemaMode}
+                  onToggleCinemaMode={() => setIsCinemaMode(!isCinemaMode)}
+                  onBoundaryChange={handleBoundaryChange}
+                  boundaryAdjusted={isBoundaryAdjusted}
+                  contextExpanded={isContextExpanded}
+                  onResetBoundary={handleResetBoundary}
+                  groundingEvidence={activeMoment?.grounding_evidence || []}
+                  videoMetadata={workspace.selectedVideo}
+                  activeMoment={activeMoment}
+                  searchQuery={submittedQuery}
+                />
+              ) : (
+                <section className="app-panel flex min-h-60 items-center justify-center rounded-2xl border border-dashed border-[var(--line-strong)] px-5 py-8 text-center lg:min-h-80">
+                  <div className="max-w-sm space-y-3">
+                    <Film aria-hidden="true" className="mx-auto h-9 w-9 text-[var(--accent)]" />
+                    <h2 className="text-lg font-semibold text-[var(--text)]">
+                      {isThai ? "เลือกวิดีโอเพื่อเริ่มค้นหา" : "Choose a video to get started"}
+                    </h2>
+                    <p className="text-sm text-[var(--text-muted)]">
+                      {isThai ? "เลือกจากคลังวิดีโอ หรือนำเข้าไฟล์ใหม่เพื่อค้นหาช่วงที่ต้องการ" : "Pick a video from the library or import a file to search for a moment."}
+                    </p>
+                    <button type="button" onClick={() => workspace.setShowUploadModal(true)} className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-[var(--accent)] bg-[var(--accent-subtle)] px-4 text-sm font-semibold text-[var(--accent)]">
+                      <Plus aria-hidden="true" className="h-4 w-4" />
+                      {isThai ? "นำเข้าวิดีโอ" : "Import video"}
+                    </button>
+                  </div>
+                </section>
+              )}
             </div>
 
-            <Dropzone
-              onUploadSuccess={(vid) => {
-                void workspace.handleUploadSuccess(vid);
-                pokePolling(12000);
-              }}
-            />
+            {/* Right Column: Results Panel (Moments Cards, Scene Captions & Video-RAG AI) */}
+            {!isCinemaMode && (
+              <ResultsPanel
+                moments={searchResult?.moments || []}
+                selectedVideo={workspace.selectedVideo}
+                searchQuery={submittedQuery}
+                isSearching={isSearching}
+                searchError={searchError}
+                hasSearched={searchResult !== null}
+                searchScope={searchResult?.scope ?? searchScope}
+                searchedVideosCount={searchResult?.searched_videos_count}
+                activeMoment={activeMoment}
+                onSelectMoment={handleSelectMoment}
+                onExpandContext={handleExpandContext}
+                onSeekToTimestamp={handleSeekFromQA}
+                onSearchWithQuery={(q) => {
+                  setSearchQuery(q);
+                  void handleSearch(q);
+                }}
+              />
+            )}
           </div>
         </div>
+      </main>
+
+      {workspace.showUploadModal && (
+        <UploadModal
+          onClose={() => workspace.setShowUploadModal(false)}
+          onUploadSuccess={(vid) => {
+            void workspace.handleUploadSuccess(vid);
+            pokePolling(12000);
+          }}
+        />
       )}
 
       {/* Shared Delete Confirmation Modal */}

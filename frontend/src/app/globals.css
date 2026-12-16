@@ -16,6 +16,7 @@
   --line-strong: #CBD5E1;
   --text: #12171F;
   --text-muted: #5A6A80;
+  --muted: var(--text-muted);
   --accent: #0A63C9;
   --accent-hover: #084E9E;
   --accent-subtle: #EBF3FC;
@@ -112,8 +113,8 @@ body {
   background: var(--scrollbar-thumb-hover);
 }
 
-/* Keyboard focus accessible */
-:where(button, input, select, textarea, [role="button"]):focus-visible {
+/* Keep keyboard focus visible in both workspace themes. */
+:where(a, button, input, select, textarea, [role="button"], [tabindex]):focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }

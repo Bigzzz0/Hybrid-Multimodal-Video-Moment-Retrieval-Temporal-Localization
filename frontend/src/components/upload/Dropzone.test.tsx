@@ -82,3 +82,30 @@ it("calls onUploadSuccess exactly once when phase1_ready=true even if Phase 2 st
   await waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1), { timeout: 3000 });
   expect(onSuccess).toHaveBeenCalledWith("v_ok");
 });
+
+it("rejects unsupported and empty files before sending an upload", () => {
+  const { container } = render(<LanguageProvider><Dropzone onUploadSuccess={vi.fn()} /></LanguageProvider>);
+  const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+  fireEvent.change(input, { target: { files: [new File(["text"], "notes.txt")] } });
+  expect(screen.getByRole("alert")).toHaveTextContent("notes.txt");
+  fireEvent.change(input, { target: { files: [new File([], "empty.mp4")] } });
+  expect(screen.getByRole("alert")).toHaveTextContent("empty.mp4");
+  expect(mocks.uploadVideo).not.toHaveBeenCalled();
+});
+
+it("does not submit the same upload twice and allows selecting the file again on failure", async () => {
+  let reject: (error: Error) => void = () => {};
+  mocks.uploadVideo.mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }));
+  mocks.uploadVideo.mockRejectedValueOnce(new Error("still offline"));
+  const { container } = render(<LanguageProvider><Dropzone onUploadSuccess={vi.fn()} /></LanguageProvider>);
+  const file = new File(["test"], "camera.MP4");
+  const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+  fireEvent.change(input, { target: { files: [file] } });
+  fireEvent.change(input, { target: { files: [file] } });
+  expect(mocks.uploadVideo).toHaveBeenCalledTimes(1);
+  reject(new Error("offline"));
+  expect(await screen.findByRole("alert")).toHaveTextContent("camera.MP4");
+  fireEvent.change(container.querySelector('input[type="file"]')!, { target: { files: [file] } });
+  await screen.findByRole("alert");
+  expect(mocks.uploadVideo).toHaveBeenCalledTimes(2);
+});

@@ -473,3 +473,100 @@ it("supports cross-video inbox switching, amber needs_review badge, capped heatm
   expect(csv).toContain("'=HYPERLINK");
   expect(csv).toContain("'\t+cmd");
 });
+
+it("identifies the scan target and retries a failed alert load", async () => {
+  mocks.getTriageAlerts.mockRejectedValueOnce({ response: { data: { detail: "QA alert failure" } } });
+  render(<LanguageProvider><EventsPage /></LanguageProvider>);
+  const target = await screen.findByText(/วิดีโอสำหรับสแกน:/);
+  expect(target).toHaveTextContent("hallway_cam.mp4");
+  expect(await screen.findByText("QA alert failure")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "ลองใหม่" }));
+  await waitFor(() => expect(mocks.getTriageAlerts).toHaveBeenCalledTimes(2));
+  expect(screen.queryByText("QA alert failure")).not.toBeInTheDocument();
+});
+
+it("restores the default filters with one action", async () => {
+  render(<LanguageProvider><EventsPage /></LanguageProvider>);
+  await screen.findAllByText("Person crouched near locker and tried handle.");
+  const highRisk = screen.getByRole("button", { name: /เฉพาะเสี่ยงสูง/ });
+  fireEvent.click(highRisk);
+  fireEvent.click(screen.getByRole("button", { name: /แสดงเคสที่ VLM ปฏิเสธ/ }));
+  expect((await screen.findAllByText("Two students chatting normally.")).length).toBeGreaterThan(0);
+  fireEvent.click(screen.getByRole("button", { name: "คืนค่าตัวกรองเริ่มต้น" }));
+  expect(screen.queryByText("Two students chatting normally.")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "คืนค่าตัวกรองเริ่มต้น" })).not.toBeInTheDocument();
+});
+
+it("navigates only visible alerts, seeks to the focused interval and does not intercept note editing", async () => {
+  render(<LanguageProvider><EventsPage /></LanguageProvider>);
+  const nav = await screen.findByRole("group", { name: "เลื่อนดูการแจ้งเตือน" });
+  const prev = screen.getByRole("button", { name: "การแจ้งเตือนก่อนหน้า" });
+  const next = screen.getByRole("button", { name: "การแจ้งเตือนถัดไป" });
+  expect(prev).toBeDisabled();
+  expect(next).toBeDisabled();
+  expect(nav).toHaveTextContent("รายการที่ 1 จาก 1");
+  fireEvent.click(screen.getByRole("button", { name: /เฉพาะเสี่ยงสูง/ }));
+  fireEvent.click(screen.getByRole("button", { name: /แสดงเคสที่ VLM ปฏิเสธ/ }));
+  const jump = screen.getByRole("button", { name: /เล่นจาก 00:09/ });
+  const player = screen.getByRole("region", { name: "วิดีโอเหตุการณ์" }).querySelector("video")!;
+  const play = vi.spyOn(player, "play").mockResolvedValue(undefined);
+  fireEvent.click(jump);
+  fireEvent.loadedMetadata(player);
+  expect(player.currentTime).toBe(9.5);
+  expect(play).toHaveBeenCalled();
+  fireEvent.keyDown(screen.getByPlaceholderText(/หมายเหตุเพิ่มเติม/), { key: "ArrowRight" });
+  expect(nav).toHaveTextContent("รายการที่ 1 จาก 2");
+  fireEvent.keyDown(jump, { key: "ArrowRight", altKey: true });
+  expect(nav).toHaveTextContent("รายการที่ 1 จาก 2");
+  fireEvent.keyDown(jump, { key: "ArrowRight" });
+  expect(nav).toHaveTextContent("รายการที่ 2 จาก 2");
+  expect(jump).toHaveFocus();
+  expect(next).toBeDisabled();
+  expect(screen.getByText("Routine hallway conversation.")).toBeVisible();
+  fireEvent.keyDown(jump, { key: "Home" });
+  expect(prev).toBeDisabled();
+  fireEvent.keyDown(jump, { key: "End" });
+  expect(next).toBeDisabled();
+  fireEvent.click(prev);
+  expect(nav).toHaveTextContent("รายการที่ 1 จาก 2");
+  fireEvent.click(next);
+  fireEvent.click(screen.getByRole("button", { name: /เฉพาะที่ VLM ยืนยัน/ }));
+  expect(nav).toHaveTextContent("รายการที่ 1 จาก 1");
+  expect(screen.queryByText("Routine hallway conversation.")).not.toBeInTheDocument();
+  expect(screen.getByText("Person crouches near hallway locker.")).toBeVisible();
+});
+
+it("retains a draft after a failed pending review and removes the reviewed alert only on success", async () => {
+  mocks.saveTriageReview.mockRejectedValueOnce(new Error("offline"));
+  render(<LanguageProvider><EventsPage /></LanguageProvider>);
+  await screen.findByText("Person crouches near hallway locker.");
+  fireEvent.click(screen.getByRole("button", { name: "ยังไม่ตรวจ" }));
+  const note = screen.getByPlaceholderText(/หมายเหตุเพิ่มเติม/);
+  fireEvent.change(note, { target: { value: "check camera" } });
+  const confirm = screen.getByRole("button", { name: "ยืนยันเหตุผิดปกติ" });
+  fireEvent.click(confirm);
+  expect(await screen.findByText(/บันทึกผลตรวจสอบไม่สำเร็จ/)).toBeVisible();
+  expect(note).toHaveValue("check camera");
+  fireEvent.click(confirm);
+  const showAll = await screen.findByRole("button", { name: "ดูฉากทั้งหมด (2)" });
+  expect(mocks.saveTriageReview).toHaveBeenLastCalledWith("vid_hallway_1", "sc_confirmed", "confirmed", "check camera");
+  expect(screen.queryByRole("button", { name: "ยืนยันเหตุผิดปกติ" })).not.toBeInTheDocument();
+  fireEvent.click(showAll);
+  expect(screen.getByText("รายการที่ 1 จาก 2")).toBeVisible();
+  expect(screen.getByPlaceholderText(/หมายเหตุเพิ่มเติม/)).toHaveValue("check camera");
+});
+
+it("keeps the inbox and blocks an unrelated video review if the chosen source has gone away", async () => {
+  window.localStorage.setItem("videomoment_lang", "en");
+  render(<LanguageProvider><EventsPage /></LanguageProvider>);
+  await screen.findByText("Person crouches near hallway locker.");
+  fireEvent.click(screen.getByRole("button", { name: /All Videos/ }));
+  const next = await screen.findByRole("button", { name: "Next alert" });
+  fireEvent.click(next);
+  expect(await screen.findByText(/Could not open this video/)).toHaveTextContent("gate_cam.mp4");
+  expect(screen.queryByRole("button", { name: "Confirm Anomaly" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /All Videos/ })).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(screen.getByRole("button", { name: "Previous alert" }));
+  expect(screen.getByRole("button", { name: "Confirm Anomaly" })).toBeEnabled();
+  expect(screen.queryByText(/Could not open this video/)).not.toBeInTheDocument();
+});

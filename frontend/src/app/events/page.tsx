@@ -3,13 +3,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ListFilter,
   Download,
   Loader2,
   Play,
   RefreshCw,
   ShieldAlert,
   WifiOff,
-  X,
 } from "lucide-react";
 import { apiClient } from "@/lib/api";
 import type {
@@ -30,13 +30,14 @@ import { useCaptionStatus, useVideoWorkspace } from "@/lib/useVideoWorkspace";
 import { AppHeader } from "@/components/layout/AppHeader";
 import { VideoSidebar } from "@/components/sidebar/VideoSidebar";
 import { VideoPlayer } from "@/components/player/VideoPlayer";
-import { Dropzone } from "@/components/upload/Dropzone";
+import { UploadModal } from "@/components/upload/UploadModal";
 import { DeleteVideoModal } from "@/components/library/DeleteVideoModal";
 import { DevPanel } from "@/components/dev/DevPanel";
 import { ShortcutModal } from "@/components/ui/ShortcutModal";
 import { AnomalyAlertsSidebar } from "@/components/anomaly/AnomalyAlertsSidebar";
 import { AnomalyEvidenceCard } from "@/components/anomaly/AnomalyEvidenceCard";
 import { useLanguage } from "@/lib/language";
+import { AlertNavigator } from "./AlertNavigator";
 
 export default function EventsPage() {
   const { language } = useLanguage();
@@ -61,12 +62,15 @@ export default function EventsPage() {
   // Server-backed operator reviews keyed by "${video_id}:${scene_id}"
   const [reviews, setReviews] = useState<Record<string, AlertReviewEntry>>({});
   const [savingReviewKey, setSavingReviewKey] = useState<string | null>(null);
-  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [reviewError, setReviewError] = useState<{ key: string; message: string } | null>(null);
 
   // Player state
   const [seekTime, setSeekTime] = useState<number | null>(null);
   const [seekSeq, setSeekSeq] = useState(0);
-  const [highlightInterval, setHighlightInterval] = useState<[number, number] | null>(null);
+  const [highlight, setHighlight] = useState<{ key: string; interval: [number, number] } | null>(null);
+  const [unavailableVideo, setUnavailableVideo] = useState<string | null>(null);
+  const navigationId = useRef(0);
+  const playerRef = useRef<HTMLDivElement>(null);
 
   // Header modals
   const [isCinemaMode, setIsCinemaMode] = useState(false);
@@ -75,14 +79,17 @@ export default function EventsPage() {
 
   const alertsReqIdRef = useRef(0);
   const alertsAbortRef = useRef<AbortController | null>(null);
+  const isForegroundRequestRef = useRef(false);
 
   const fetchAlertsForScope = useCallback(
     async (targetScope: AlertScope, videoId?: string, opts?: { silent?: boolean }) => {
       if (targetScope === "video" && !videoId) return;
+      if (opts?.silent && alertsAbortRef.current && isForegroundRequestRef.current) return;
       alertsAbortRef.current?.abort();
       const ctrl = new AbortController();
       alertsAbortRef.current = ctrl;
       const reqId = ++alertsReqIdRef.current;
+      isForegroundRequestRef.current = !opts?.silent;
       if (!opts?.silent) {
         setIsLoadingAlerts(true);
       }
@@ -113,10 +120,12 @@ export default function EventsPage() {
           return;
         }
         const detail = err?.response?.data?.detail;
-        setAlertsError(typeof detail === "string" ? detail : "โหลดรายการแจ้งเตือนไม่สำเร็จ");
+        setAlertsError(typeof detail === "string" ? detail : "");
       } finally {
-        if (reqId === alertsReqIdRef.current && !ctrl.signal.aborted && !opts?.silent) {
-          setIsLoadingAlerts(false);
+        if (reqId === alertsReqIdRef.current) {
+          alertsAbortRef.current = null;
+          isForegroundRequestRef.current = false;
+          if (!opts?.silent) setIsLoadingAlerts(false);
         }
       }
     },
@@ -131,7 +140,9 @@ export default function EventsPage() {
       setAlertsError(null);
       setSelectedAlertKey(null);
       setSeekTime(null);
-      setHighlightInterval(null);
+      setHighlight(null);
+      navigationId.current++;
+      setUnavailableVideo(null);
       setActiveTag("all");
       setReviewError(null);
     },
@@ -190,6 +201,7 @@ export default function EventsPage() {
     if (scope !== "video") return;
     if (!activeVideoId) {
       setAlertsData(null);
+      setIsLoadingAlerts(false);
       setReviews({});
       return;
     }
@@ -198,6 +210,31 @@ export default function EventsPage() {
       alertsAbortRef.current?.abort();
     };
   }, [scope, activeVideoId, fetchAlertsForScope]);
+
+  const changeScope = (next: AlertScope) => {
+    if (scope === next) return;
+    alertsAbortRef.current?.abort();
+    setScope(next);
+    setAlertsData(null);
+    setAlertsError(null);
+    setSelectedAlertKey(null);
+    setActiveTag("all");
+    setSeekTime(null);
+    setHighlight(null);
+    navigationId.current++;
+    setUnavailableVideo(null);
+    setReviewError(null);
+  };
+
+  const filtersChanged = !onlyHighRisk || confirmedOnly || showRefuted || pendingOnly || activeTag !== "all";
+  const resetFilters = () => {
+    setOnlyHighRisk(true);
+    setConfirmedOnly(false);
+    setShowRefuted(false);
+    setPendingOnly(false);
+    setActiveTag("all");
+  };
+  const scanProgress = Math.max(0, Math.min(100, captionStatus?.progress_percent ?? 0));
 
   const allAlerts = alertsData?.alerts || [];
   const riskThreshold = alertsData?.risk_threshold ?? 0.38;
@@ -243,18 +280,25 @@ export default function EventsPage() {
     });
   }, [allAlerts, onlyHighRisk, confirmedOnly, showRefuted, pendingOnly, reviews, activeVideoId, activeTag, riskThreshold]);
 
-  // Keep selectedAlert synced with visible queue using composite key
-  const selectedAlert = useMemo(() => {
-    if (!selectedAlertKey) return filteredAlerts[0] || null;
-    return (
-      filteredAlerts.find((a) => alertKey(a, activeVideoId) === selectedAlertKey) ||
-      allAlerts.find((a) => alertKey(a, activeVideoId) === selectedAlertKey) ||
-      filteredAlerts[0] ||
-      null
-    );
-  }, [selectedAlertKey, filteredAlerts, allAlerts, activeVideoId]);
-
+  // Never offer a decision on an alert hidden by a filter or removed from the inbox.
+  const selectedIndex = selectedAlertKey
+    ? filteredAlerts.findIndex((a) => alertKey(a, activeVideoId) === selectedAlertKey)
+    : -1;
+  const visibleIndex = Math.max(0, selectedIndex);
+  const selectedAlert = filteredAlerts[visibleIndex] ?? null;
   const effectiveSelectedKey = selectedAlert ? alertKey(selectedAlert, activeVideoId) : null;
+  const needsVideoSwitch = Boolean(selectedAlert?.video_id && selectedAlert.video_id !== activeVideoId);
+
+  useEffect(() => {
+    if (!selectedAlertKey || selectedIndex >= 0) return;
+    navigationId.current++;
+    setSelectedAlertKey(null);
+    setHighlight(null);
+    setSeekTime(null);
+    setUnavailableVideo(null);
+    setReviewError(null);
+  }, [selectedAlertKey, selectedIndex]);
+
   const selectedReview = selectedAlert
     ? reviews[alertKey(selectedAlert, activeVideoId)] || selectedAlert.review || undefined
     : undefined;
@@ -262,86 +306,83 @@ export default function EventsPage() {
   const effectiveHighlightInterval = useMemo<[number, number] | null>(() => {
     if (!selectedAlert) return null;
     if (selectedAlert.video_id && selectedAlert.video_id !== activeVideoId) return null;
-    if (highlightInterval) return highlightInterval;
+    if (highlight && highlight.key === effectiveSelectedKey) return highlight.interval;
     const risk = selectedAlert.fused_risk_score ?? selectedAlert.d1_risk_score ?? 0;
     if (risk >= riskThreshold || selectedAlert.vlm_confirmed) {
       return getAlertFocusInterval(selectedAlert);
     }
     return null;
-  }, [highlightInterval, selectedAlert, activeVideoId, riskThreshold]);
-
-  const triggerSeek = useCallback((time: number, interval?: [number, number]) => {
-    setSeekTime(time);
-    setSeekSeq((n) => n + 1);
-    if (interval) setHighlightInterval(interval);
-  }, []);
+  }, [highlight, effectiveSelectedKey, selectedAlert, activeVideoId, riskThreshold]);
 
   const navigateAndSeek = useCallback(
-    async (time: number, interval?: [number, number], targetVideoId?: string) => {
+    async (alert: TriageAlertItem, time: number, interval?: [number, number]) => {
+      const requestId = ++navigationId.current;
+      const key = alertKey(alert, activeVideoIdRef.current);
+      const targetVideoId = alert.video_id;
+      setSelectedAlertKey(key);
+      setReviewError(null);
+      setUnavailableVideo(null);
       if (targetVideoId && targetVideoId !== activeVideoIdRef.current) {
         let targetVideo = workspace.videos.find((v) => v.id === targetVideoId);
         if (!targetVideo) {
-          const refreshed = await workspace.fetchVideos(targetVideoId);
+          // Refresh without changing the current scope or overriding a newer selection.
+          const refreshed = await apiClient.getVideos().catch(() => []);
+          if (requestId !== navigationId.current) return;
           targetVideo = refreshed.find((v) => v.id === targetVideoId);
         }
-        if (!targetVideo) return;
+        if (!targetVideo) {
+          setUnavailableVideo(targetVideoId);
+          return;
+        }
         workspace.selectVideo(targetVideo, { preserveSearch: true });
       }
-      triggerSeek(time, interval);
+      setSeekTime(time);
+      setSeekSeq((n) => n + 1);
+      setHighlight(interval ? { key, interval } : null);
     },
-    [workspace, triggerSeek]
+    [workspace]
   );
 
-  const handleSelectAlert = useCallback(
-    (alert: TriageAlertItem) => {
-      setSelectedAlertKey(alertKey(alert, activeVideoIdRef.current));
-      setReviewError(null);
-      const [start, end] = getAlertFocusInterval(alert);
-      void navigateAndSeek(start, [start, end], alert.video_id);
-    },
-    [navigateAndSeek]
-  );
+  const handleSelectAlert = (alert: TriageAlertItem) => {
+    const interval = getAlertFocusInterval(alert);
+    void navigateAndSeek(alert, interval[0], interval);
+  };
+
+  const selectFromQueue = (alert: TriageAlertItem) => {
+    handleSelectAlert(alert);
+    // In stacked layouts the queue is below the evidence and the player is offscreen.
+    if (window.matchMedia?.("(max-width: 1279px)")?.matches) {
+      playerRef.current?.focus({ preventScroll: true });
+      playerRef.current?.scrollIntoView?.({ block: "start" });
+    }
+  };
 
   const handleSaveReview = useCallback(
     async (targetVideoId: string, sceneId: string, decision: AlertReviewDecision, note: string) => {
       if (!targetVideoId || !sceneId) return;
       const key = `${targetVideoId}:${sceneId}`;
       const cleanNote = note.trim();
-      const prevEntry = reviews[key];
-      const optimistic: AlertReviewEntry = {
-        status: decision,
-        note: cleanNote,
-        updatedAt: new Date().toISOString(),
-      };
+      // Do not drop a pending item (and its draft note) until the server accepts the decision.
       setSavingReviewKey(key);
       setReviewError(null);
-      setReviews((prev) => ({ ...prev, [key]: optimistic }));
       try {
         const saved = await apiClient.saveTriageReview(targetVideoId, sceneId, decision, cleanNote);
         setReviews((prev) => ({ ...prev, [key]: saved }));
       } catch (err: any) {
-        setReviews((prev) => {
-          const next = { ...prev };
-          if (prevEntry) {
-            next[key] = prevEntry;
-          } else {
-            delete next[key];
-          }
-          return next;
-        });
         const detail = err?.response?.data?.detail;
-        setReviewError(
-          typeof detail === "string"
+        setReviewError({
+          key,
+          message: typeof detail === "string"
             ? detail
             : isTh
-            ? "บันทึกผลตรวจสอบลงเซิร์ฟเวอร์ไม่สำเร็จ"
-            : "Failed to save triage review to server"
-        );
+            ? "บันทึกผลตรวจสอบไม่สำเร็จ กรุณาลองใหม่"
+            : "Could not save your review. Please try again.",
+        });
       } finally {
         setSavingReviewKey((curr) => (curr === key ? null : curr));
       }
     },
-    [reviews, isTh]
+    [isTh]
   );
 
   const handleExportCsv = useCallback(() => {
@@ -369,7 +410,7 @@ export default function EventsPage() {
         activeVideoId={activeVideoId}
       />
 
-      <main className="flex-1 w-full max-w-[1680px] mx-auto p-3 sm:p-4 md:p-5 flex flex-col lg:flex-row gap-4 items-start">
+      <main className="flex-1 w-full max-w-[1680px] mx-auto p-3 sm:p-4 md:p-5 flex flex-col xl:flex-row gap-4 items-start">
         {/* Left Column: Shared Uploaded Video Library */}
         {!isCinemaMode && (
           <VideoSidebar
@@ -388,27 +429,23 @@ export default function EventsPage() {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-base font-bold text-[var(--text)] flex items-center gap-2">
-                  <ShieldAlert className="w-5 h-5 text-amber-500" />
-                  <span>
-                    {isTh
-                      ? "ตรวจจับสิ่งผิดปกติในโถงทางเดิน (Hallway Anomaly Screening)"
-                      : "Hallway Anomaly Screening"}
-                  </span>
+                  <ShieldAlert aria-hidden="true" className="w-5 h-5 shrink-0 text-amber-500" />
+                  {isTh ? "ตรวจจับสิ่งผิดปกติในโถงทางเดิน" : "Hallway Anomaly Screening"}
                 </h2>
                 <p className="text-xs text-[var(--text-muted)] mt-0.5">
                   {isTh
-                    ? "YOLO26n 4 FPS Kinematics → LiquidAI d1-3B 2-Tier → Qwen3-VL-8B ยืนยันเหตุการณ์จริง"
-                    : "YOLO26n 4 FPS Kinematics → LiquidAI d1-3B 2-Tier → Qwen3-VL-8B Confirm/Refute"}
+                    ? "เลือกเหตุการณ์เพื่อดูคลิป ตรวจหลักฐาน และบันทึกผล"
+                    : "Select an alert to view the footage, check the evidence and record a decision."}
                 </p>
               </div>
 
               {/* Action Controls */}
               <div className="flex flex-wrap items-center gap-2">
                 {/* Scope Switcher: This Video vs All Videos Inbox */}
-                <div className="inline-flex items-center rounded-xl border border-[var(--line)] bg-[var(--bg)] p-0.5 text-xs">
+                <div role="group" aria-label={isTh ? "ขอบเขตการแจ้งเตือน" : "Alert scope"} className="inline-flex flex-wrap items-center rounded-xl border border-[var(--line)] bg-[var(--bg)] p-0.5 text-xs">
                   <button
                     type="button"
-                    onClick={() => setScope("video")}
+                    onClick={() => changeScope("video")}
                     aria-pressed={scope === "video"}
                     className={`px-2.5 py-1.5 rounded-lg font-medium transition-colors cursor-pointer ${
                       scope === "video"
@@ -420,7 +457,7 @@ export default function EventsPage() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setScope("all")}
+                    onClick={() => changeScope("all")}
                     aria-pressed={scope === "all"}
                     className={`px-2.5 py-1.5 rounded-lg font-medium transition-colors cursor-pointer ${
                       scope === "all"
@@ -431,6 +468,13 @@ export default function EventsPage() {
                     {isTh ? `ทุกวิดีโอ (${workspace.videos.length})` : `All Videos (${workspace.videos.length})`}
                   </button>
                 </div>
+
+                {!isCinemaMode && (
+                  <a href="#alert-queue" className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-[var(--accent-subtle)] px-3 text-xs font-semibold text-[var(--accent)] xl:hidden">
+                    <ListFilter aria-hidden="true" className="h-4 w-4" />
+                    {isTh ? "ดูรายการและตัวกรอง" : "View alerts & filters"} ({filteredAlerts.length})
+                  </a>
+                )}
 
                 <button
                   type="button"
@@ -467,7 +511,7 @@ export default function EventsPage() {
                   onClick={() => void triggerRebuild(8, true)}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--accent)] text-white hover:opacity-95 text-xs font-semibold shadow-sm transition-opacity disabled:opacity-50 cursor-pointer"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isScanning || isStartingScan ? "animate-spin" : ""}`} />
+                  <RefreshCw className={`w-3.5 h-3.5 ${isScanning || isStartingScan ? "motion-safe:animate-spin" : ""}`} />
                   <span>
                     {isScanning || isStartingScan
                       ? isTh
@@ -492,22 +536,32 @@ export default function EventsPage() {
               </div>
             </div>
 
+            <div className="min-w-0 space-y-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs">
+              <p className="break-words text-[var(--text)]">
+                {isTh ? "วิดีโอสำหรับสแกน: " : "Scan target: "}
+                <strong>{workspace.selectedVideo?.filename ?? (isTh ? "ยังไม่ได้เลือก" : "No video selected")}</strong>
+              </p>
+              {scope === "all" && <p className="text-[var(--text-muted)]">
+                {isTh ? "รายการรวมแสดงทุกวิดีโอ แต่ปุ่มสแกนใช้กับวิดีโอที่เลือกเท่านั้น" : "The inbox shows all videos. Scan only runs on the selected video."}
+              </p>}
+            </div>
+
             {/* Live Phase 2 Progress Bar */}
             {isScanning && (
               <div className="rounded-xl border border-[var(--accent)]/30 bg-[var(--accent-subtle)] px-3 py-2 space-y-1.5 text-xs">
-                <div className="flex items-center justify-between text-[var(--accent)] font-medium">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[var(--accent)] font-medium">
                   <span className="flex items-center gap-1.5">
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     {isTh ? "กำลังคัดกรองด้วย d1-3B และยืนยันด้วย Qwen3-VL-8B" : "Running d1-3B triage & Qwen3-VL-8B confirmation"}
                   </span>
                   <span className="font-mono font-bold">
-                    {captionStatus?.completed_count || 0}/{captionStatus?.expected_count || 0} ({captionStatus?.progress_percent || 0}%)
+                    {captionStatus?.completed_count || 0}/{captionStatus?.expected_count || 0} ({scanProgress}%)
                   </span>
                 </div>
-                <div className="w-full h-1.5 rounded-full bg-[var(--line)] overflow-hidden">
+                <div role="progressbar" aria-label={isTh ? "ความคืบหน้าการสแกน" : "Scan progress"} aria-valuenow={scanProgress} aria-valuemin={0} aria-valuemax={100} className="w-full h-1.5 rounded-full bg-[var(--line)] overflow-hidden">
                   <div
                     className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
-                    style={{ width: `${Math.max(5, captionStatus?.progress_percent || 0)}%` }}
+                    style={{ width: `${scanProgress}%` }}
                   />
                 </div>
               </div>
@@ -553,48 +607,84 @@ export default function EventsPage() {
             </div>
           </section>
 
-          {alertsError && (
+          {alertsError !== null && (
             <div
               role="alert"
               className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-600 dark:text-red-300 flex items-center gap-2"
             >
               <AlertTriangle className="w-4 h-4 flex-shrink-0" />
-              <span>{alertsError}</span>
+              <span className="min-w-0 flex-1 break-words">{alertsError || (isTh ? "โหลดรายการแจ้งเตือนไม่สำเร็จ" : "Could not load alerts.")}</span>
+              <button type="button" disabled={isLoadingAlerts} onClick={() => void fetchAlertsForScope(scope, activeVideoId)} className="min-h-11 shrink-0 rounded-lg border border-current px-3 font-semibold disabled:opacity-50">
+                {isTh ? "ลองใหม่" : "Retry"}
+              </button>
             </div>
           )}
 
           {/* Shared Video Studio Player with Anomaly Risk Heatmap */}
           {workspace.selectedVideo ? (
             <>
-              <VideoPlayer
-                streamUrl={apiClient.getVideoStreamUrl(workspace.selectedVideo.id)}
-                duration={workspace.selectedVideo.duration_sec}
-                seekTime={seekTime}
-                seekSeq={seekSeq}
-                highlightInterval={effectiveHighlightInterval}
-                heatmapData={riskHeatmap}
-                heatmapTone="risk"
-                heatmapLabel={
-                  isTh ? "กราฟความเสี่ยงสิ่งผิดปกติ (Anomaly Risk Timeline)" : "Anomaly Risk Timeline"
-                }
-                keyframeRecords={workspace.keyframeRecords}
-                fps={workspace.selectedVideo.fps || 25}
-                isCinemaMode={isCinemaMode}
-                onToggleCinemaMode={() => setIsCinemaMode((v) => !v)}
-                videoMetadata={workspace.selectedVideo}
-              />
+              <div
+                ref={playerRef}
+                role="region"
+                tabIndex={-1}
+                aria-label={isTh ? "วิดีโอเหตุการณ์" : "Alert video"}
+                className="min-w-0 scroll-mt-4"
+              >
+                <VideoPlayer
+                  streamUrl={apiClient.getVideoStreamUrl(workspace.selectedVideo.id)}
+                  duration={workspace.selectedVideo.duration_sec}
+                  seekTime={seekTime}
+                  seekSeq={seekSeq}
+                  highlightInterval={effectiveHighlightInterval}
+                  heatmapData={riskHeatmap}
+                  heatmapTone="risk"
+                  heatmapLabel={
+                    isTh ? "กราฟความเสี่ยงสิ่งผิดปกติ (Anomaly Risk Timeline)" : "Anomaly Risk Timeline"
+                  }
+                  keyframeRecords={workspace.keyframeRecords}
+                  fps={workspace.selectedVideo.fps || 25}
+                  isCinemaMode={isCinemaMode}
+                  onToggleCinemaMode={() => setIsCinemaMode((v) => !v)}
+                  videoMetadata={workspace.selectedVideo}
+                />
+              </div>
 
-              {/* Selected Alert Evidence Inspector */}
-              <AnomalyEvidenceCard
-                videoId={workspace.selectedVideo.id}
-                scope={scope}
-                alert={selectedAlert}
-                review={selectedReview}
-                isSavingReview={Boolean(effectiveSelectedKey && savingReviewKey === effectiveSelectedKey)}
-                reviewError={reviewError}
-                onSaveReview={(vid, sid, dec, note) => void handleSaveReview(vid, sid, dec, note)}
-                onSeekTo={(time, interval, targetVid) => void navigateAndSeek(time, interval, targetVid)}
-              />
+              <AlertNavigator alerts={filteredAlerts} index={visibleIndex} onSelect={handleSelectAlert} />
+              {selectedAlert && needsVideoSwitch ? (
+                <div className="app-panel rounded-2xl p-4 text-sm text-[var(--text)]">
+                  <p role={unavailableVideo === selectedAlert.video_id ? "alert" : "status"} className="break-words">
+                    {unavailableVideo === selectedAlert.video_id
+                      ? isTh ? "เปิดวิดีโอนี้ไม่ได้ กรุณาลองใหม่" : "Could not open this video. Please try again."
+                      : isTh ? "เหตุการณ์นี้อยู่ในวิดีโออื่น" : "This alert is in a different video."}
+                    {" "}<strong>{selectedAlert.video_filename || selectedAlert.video_id}</strong>
+                  </p>
+                  <button type="button" onClick={() => handleSelectAlert(selectedAlert)} className="mt-2 min-h-11 rounded-xl bg-[var(--accent-subtle)] px-3 text-xs font-semibold text-[var(--accent)]">
+                    {isTh ? "เปิดวิดีโอของเหตุการณ์นี้" : "Open alert video"}
+                  </button>
+                </div>
+              ) : selectedAlert ? (
+                <AnomalyEvidenceCard
+                  videoId={workspace.selectedVideo.id}
+                  scope={scope}
+                  alert={selectedAlert}
+                  review={selectedReview}
+                  isSavingReview={savingReviewKey !== null}
+                  reviewError={reviewError?.key === effectiveSelectedKey ? reviewError.message : null}
+                  onSaveReview={(vid, sid, dec, note) => void handleSaveReview(vid, sid, dec, note)}
+                  onSeekTo={(time, interval) => void navigateAndSeek(selectedAlert, time, interval)}
+                />
+              ) : !isLoadingAlerts && allAlerts.length > 0 ? (
+                <div className="app-panel flex flex-wrap items-center justify-between gap-2 rounded-2xl p-3 text-xs text-[var(--text)]">
+                  <p role="status">{isTh ? "ไม่มีเหตุการณ์ตรงกับตัวกรอง" : "No matching alerts."}</p>
+                  <button
+                    type="button"
+                    onClick={() => { resetFilters(); setOnlyHighRisk(false); setShowRefuted(true); }}
+                    className="min-h-11 rounded-xl bg-[var(--accent-subtle)] px-3 font-semibold text-[var(--accent)]"
+                  >
+                    {isTh ? "ดูฉากทั้งหมด" : "Show all scenes"} ({allAlerts.length})
+                  </button>
+                </div>
+              ) : null}
             </>
           ) : (
             <div className="aspect-video app-panel rounded-2xl flex items-center justify-center text-[var(--muted)] border border-[var(--line)]">
@@ -603,10 +693,11 @@ export default function EventsPage() {
                   {isTh ? "ยังไม่ได้เลือกวิดีโอ" : "No video selected"}
                 </p>
                 <p className="text-xs">
-                  {isTh
-                    ? 'เลือกวิดีโอจากคลังทางซ้าย หรือคลิก "+ นำเข้าวิดีโอ" เพื่อเริ่มตรวจจับสิ่งผิดปกติ'
-                    : 'Select a video on the left or click "+ Import Video" to start anomaly screening.'}
+                  {isTh ? "เลือกวิดีโอจากคลังหรือนำเข้าไฟล์เพื่อเริ่มตรวจสอบ" : "Choose a video from the library or import a file to start screening."}
                 </p>
+                <button type="button" onClick={() => workspace.setShowUploadModal(true)} className="min-h-11 rounded-xl bg-[var(--accent-subtle)] px-4 text-xs font-semibold text-[var(--accent)]">
+                  {isTh ? "นำเข้าเพื่อเริ่มตรวจสอบ" : "Import to start screening"}
+                </button>
               </div>
             </div>
           )}
@@ -614,58 +705,50 @@ export default function EventsPage() {
 
         {/* Right Column: Filterable Anomaly Alert Queue */}
         {!isCinemaMode && (
-          <AnomalyAlertsSidebar
-            alerts={filteredAlerts}
-            totalTriaged={summary.totalTriaged}
-            riskThreshold={riskThreshold}
-            scope={scope}
-            activeVideoId={activeVideoId}
-            selectedAlertKey={effectiveSelectedKey}
-            keyframes={workspace.keyframeRecords}
-            reviews={reviews}
-            isLoading={isLoadingAlerts}
-            isScanning={isScanning}
-            onlyHighRisk={onlyHighRisk}
-            onToggleOnlyHighRisk={setOnlyHighRisk}
-            confirmedOnly={confirmedOnly}
-            onToggleConfirmedOnly={setConfirmedOnly}
-            showRefuted={showRefuted}
-            onToggleShowRefuted={setShowRefuted}
-            pendingOnly={pendingOnly}
-            onTogglePendingOnly={setPendingOnly}
-            activeTag={activeTag}
-            onSelectTag={setActiveTag}
-            tagCounts={summary.byTag}
-            onSelectAlert={handleSelectAlert}
-          />
+          <div id="alert-queue" tabIndex={-1} role="region" aria-label={isTh ? "รายการและตัวกรอง" : "Alerts and filters"} className="w-full min-w-0 scroll-mt-4 space-y-2 xl:w-auto xl:shrink-0 max-xl:[&>aside]:w-full">
+            {filtersChanged && (
+              <button type="button" onClick={resetFilters} className="min-h-11 rounded-xl border border-[var(--line)] bg-[var(--panel)] px-3 text-xs font-semibold text-[var(--text)]">
+                {isTh ? "คืนค่าตัวกรองเริ่มต้น" : "Reset filters"}
+              </button>
+            )}
+            <AnomalyAlertsSidebar
+              alerts={filteredAlerts}
+              totalTriaged={summary.totalTriaged}
+              riskThreshold={riskThreshold}
+              scope={scope}
+              activeVideoId={activeVideoId}
+              selectedAlertKey={effectiveSelectedKey}
+              keyframes={workspace.keyframeRecords}
+              reviews={reviews}
+              isLoading={isLoadingAlerts}
+              isScanning={isScanning}
+              onlyHighRisk={onlyHighRisk}
+              onToggleOnlyHighRisk={setOnlyHighRisk}
+              confirmedOnly={confirmedOnly}
+              onToggleConfirmedOnly={setConfirmedOnly}
+              showRefuted={showRefuted}
+              onToggleShowRefuted={setShowRefuted}
+              pendingOnly={pendingOnly}
+              onTogglePendingOnly={setPendingOnly}
+              activeTag={activeTag}
+              onSelectTag={setActiveTag}
+              tagCounts={summary.byTag}
+              onSelectAlert={selectFromQueue}
+            />
+          </div>
         )}
       </main>
 
       {/* Shared Upload Modal */}
       {workspace.showUploadModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="app-panel border border-[var(--line)] rounded-2xl max-w-2xl w-full p-6 shadow-2xl space-y-4 animate-in fade-in zoom-in-95 duration-200">
-            <div className="flex items-center justify-between pb-2 border-b border-[var(--line)]">
-              <h3 className="text-base font-bold text-[var(--text)]">
-                {isTh ? "นำเข้าวิดีโอเพื่อตรวจจับสิ่งผิดปกติ" : "Upload Video for Anomaly Screening"}
-              </h3>
-              <button
-                type="button"
-                onClick={() => workspace.setShowUploadModal(false)}
-                className="p-1.5 rounded-lg text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--line)]/50 transition-colors"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <Dropzone
-              onUploadSuccess={(vid) => {
-                void workspace.handleUploadSuccess(vid);
-                pokePolling(12000);
-              }}
-            />
-          </div>
-        </div>
+        <UploadModal
+          title={isTh ? "นำเข้าวิดีโอเพื่อตรวจจับสิ่งผิดปกติ" : "Import video for anomaly screening"}
+          onClose={() => workspace.setShowUploadModal(false)}
+          onUploadSuccess={(vid) => {
+            void workspace.handleUploadSuccess(vid);
+            pokePolling(12000);
+          }}
+        />
       )}
 
       {/* Shared Delete Confirmation Modal */}

@@ -3,14 +3,15 @@
 import React, { useState } from "react";
 import {
   Search,
-  Sparkles,
+  ChevronDown,
+  BookOpen,
+  SlidersHorizontal,
   X,
   AlertTriangle,
   Loader2,
   RefreshCw,
   Play,
   ShieldCheck,
-  WifiOff,
 } from "lucide-react";
 import { CaptionStatus } from "@/lib/types";
 import { useLanguage, Language } from "@/lib/language";
@@ -42,7 +43,7 @@ const EXAMPLE_TABS_CONFIG: Record<Language, { id: ExampleCategory; label: string
   th: [
     {
       id: "hallway",
-      label: "โถงทางเดิน / ผิดปกติ",
+      label: "โถงทางเดิน",
       queries: [
         "คนเดินวนน่าสงสัย",
         "คนก้มเก็บของ",
@@ -76,10 +77,10 @@ const EXAMPLE_TABS_CONFIG: Record<Language, { id: ExampleCategory; label: string
   en: [
     {
       id: "hallway",
-      label: "Hallway / Anomalies",
+      label: "Hallway",
       queries: [
-        "person loitering pacing",
-        "person bending down picking up",
+        "person pacing in a hallway",
+        "person bending down to pick something up",
         "person running in hallway",
         "unattended backpack left on floor",
         "peering into doorway",
@@ -94,7 +95,7 @@ const EXAMPLE_TABS_CONFIG: Record<Language, { id: ExampleCategory; label: string
     {
       id: "classroom",
       label: "Classroom",
-      queries: ["instructor standing front", "students sitting at desks", "writing on whiteboard", "standing up"],
+      queries: ["teacher standing at the front", "students sitting at desks", "writing on whiteboard", "standing up"],
     },
     {
       id: "vehicle",
@@ -142,315 +143,269 @@ export const SearchSection: React.FC<SearchSectionProps> = ({
     captionStatus?.status === "unavailable" ||
     captionStatus?.status === "cancelled";
 
+  const th = language === "th";
+  const [panel, setPanel] = useState<"examples" | "settings" | null>(null);
+  const id = React.useId();
+  const composingRef = React.useRef(false);
+  const canSearch = searchScope === "all" ? videoCount > 0 : Boolean(videoId);
+  const hasQuery = Boolean(searchQuery.trim());
+  const canSubmit = canSearch && !isSearching && hasQuery;
+  const opener = React.useRef<HTMLButtonElement | null>(null);
+  const scopeHint = searchScope === "all"
+    ? (th ? "ค้นหาทั้งคลัง" : "All videos")
+    : (th ? "ค้นหาในวิดีโอนี้" : "This video");
+  const profileHint = searchProfile === "accurate"
+    ? (th ? "Accurate ตรวจฉากละเอียดขึ้น อาจใช้เวลานานขึ้น" : "Accurate checks scenes more closely and may take longer.")
+    : hasQuery
+      ? (th ? "Fast เหมาะกับการค้นรอบแรก" : "Fast is best for a first pass.")
+      : (th ? "ลองระบุว่าใครทำอะไร เช่น “คนวิ่ง”" : "Describe an action, like “a person running”.");
+  const captionBusy = isCaptionRunning || isCaptionSubmitting || isCaptionCancelling;
+  const expandedSettings = panel === "settings" && Boolean(videoId);
+  const availableExamples = currentExampleTabs.find(tab => tab.id === activeTab)?.queries ?? [];
+  const runSuggestion = (query: string) => {
+    if (isSearching) return;
+    onSearchQueryChange(query);
+    setPanel(null);
+    searchInputRef.current?.focus();
+    if (canSearch) onSearch(query);
+  };
+  const segment = (active: boolean) =>
+    "min-h-9 rounded-lg px-2.5 text-xs font-medium transition-colors disabled:opacity-50 " +
+    (active
+      ? "bg-[var(--accent-subtle)] text-[var(--accent)]"
+      : "text-[var(--text-muted)] hover:bg-[var(--card-hover)] hover:text-[var(--text)]");
+  const chip = "min-h-9 max-w-full rounded-lg border border-[var(--line)] px-3 py-1.5 text-left text-xs text-[var(--text)] [overflow-wrap:anywhere] hover:border-[var(--accent)] hover:bg-[var(--accent-subtle)] disabled:opacity-50";
+  const disclosure = (open: boolean) =>
+    "inline-flex min-h-9 items-center gap-1.5 rounded-lg px-2 text-xs font-medium hover:bg-[var(--card-hover)] " +
+    (open ? "text-[var(--accent)]" : "text-[var(--text-muted)] hover:text-[var(--text)]");
+
   return (
-    <div className="flex flex-col gap-3 rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-4 shadow-sm transition-colors">
-      {/* 1. Main Search Bar */}
+    <section
+      aria-label={t("search.button")}
+      className="min-w-0 space-y-2.5 rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-3 shadow-sm sm:p-4"
+      onKeyDown={e => {
+        if (e.key !== "Escape" || !panel || composingRef.current || e.nativeEvent.isComposing || e.target instanceof HTMLSelectElement) return;
+        e.preventDefault();
+        setPanel(null);
+        opener.current?.focus();
+      }}
+    >
       <form
-        onSubmit={(e) => {
+        role="search"
+        onSubmit={e => {
           e.preventDefault();
-          onSearch();
+          if (canSubmit && !composingRef.current) {
+            setPanel(null);
+            onSearch();
+          }
         }}
-        className="flex items-center gap-2.5"
+        className="flex min-w-0 items-center gap-2"
       >
-        <div className="relative flex-1">
+        <div className="relative min-w-0 flex-1">
           <input
             ref={searchInputRef}
+            id="moment-query"
+            aria-keyshortcuts="Control+K Meta+K /"
             type="text"
+            enterKeyHint="search"
+            autoComplete="off"
+            aria-label={th ? "อธิบายฉากที่ต้องการค้นหา" : "Describe the scene to find"}
+            aria-describedby={id + "-hint"}
             value={searchQuery}
-            onChange={(e) => onSearchQueryChange(e.target.value)}
-            placeholder={t("search.placeholder")}
-            className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] py-3 pl-10 pr-24 text-sm text-[var(--text)] placeholder-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
+            onChange={e => onSearchQueryChange(e.target.value)}
+            onCompositionStart={() => { composingRef.current = true; }}
+            onCompositionEnd={() => { composingRef.current = false; }}
+            onKeyDown={e => {
+              if (e.key === "Enter" && (composingRef.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229)) {
+                e.preventDefault();
+              }
+            }}
+            placeholder={th ? "เช่น คนกำลังปั่นจักรยาน" : "E.g. a person riding a bike"}
+            className={"h-12 w-full min-w-0 scroll-mt-6 rounded-xl border border-[var(--line)] bg-[var(--bg)] pl-3 pr-10 text-base text-[var(--text)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)] sm:pl-10 sm:text-sm lg:scroll-mt-24 " + (searchQuery ? "sm:pr-12" : "sm:pr-16")}
           />
-          <Search className="absolute left-3.5 top-3.5 h-4 w-4 text-[var(--text-muted)]" />
-
-          {/* Quick Clear and Ctrl K indicator */}
-          <div className="absolute right-3 top-2.5 flex items-center gap-1.5">
+          <Search aria-hidden="true" className="pointer-events-none absolute left-3.5 top-4 hidden h-4 w-4 text-[var(--text-muted)] sm:block" />
+          <div className="absolute inset-y-0 right-1.5 flex items-center gap-1">
             {searchQuery && (
               <button
                 type="button"
-                onClick={() => onSearchQueryChange("")}
-                className="p-1 text-[var(--text-muted)] hover:text-[var(--text)]"
+                onClick={() => {
+                  onSearchQueryChange("");
+                  searchInputRef.current?.focus();
+                }}
+                className="grid h-9 w-9 place-items-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--card-hover)] hover:text-[var(--text)]"
+                aria-label={t("search.clearTooltip")}
                 title={t("search.clearTooltip")}
               >
-                <X className="h-3.5 w-3.5" />
+                <X aria-hidden="true" className="h-4 w-4" />
               </button>
             )}
-            <kbd className="hidden rounded border border-[var(--line-strong)] bg-[var(--panel)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)] sm:inline-block">
-              Ctrl K
-            </kbd>
+            {!searchQuery && <kbd aria-hidden="true" className="mr-1 hidden rounded border border-[var(--line)] bg-[var(--panel)] px-1.5 py-1 font-mono text-[10px] text-[var(--text-muted)] sm:block">Ctrl K</kbd>}
           </div>
         </div>
-
-        {/* Search Submit Button */}
         <button
           type="submit"
-          disabled={isSearching || (searchScope === "all" ? videoCount === 0 : !videoId)}
-          className="inline-flex flex-shrink-0 items-center gap-2 rounded-xl bg-[var(--accent)] px-5 py-3 text-xs font-semibold text-[var(--accent-text)] shadow-sm transition-opacity hover:opacity-95 disabled:opacity-50 cursor-pointer"
+          disabled={!canSubmit}
+          aria-label={isSearching ? t("search.searching") : t("search.button")}
+          className="inline-flex h-12 shrink-0 items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-3.5 text-sm font-semibold text-[var(--accent-text)] shadow-sm transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 sm:px-5"
         >
-          {isSearching ? (
-            <>
-              <Loader2 className="h-4 w-4 animate-spin" />
-              <span>{t("search.searching")}</span>
-            </>
-          ) : (
-            <>
-              <Sparkles className="h-4 w-4 fill-current/20" />
-              <span>{t("search.button")}</span>
-            </>
-          )}
+          {isSearching ? <Loader2 aria-hidden="true" className="h-4 w-4 motion-safe:animate-spin" /> : <Search aria-hidden="true" className="h-4 w-4" />}
+          <span className="hidden sm:inline">{isSearching ? t("search.searching") : t("search.button")}</span>
         </button>
       </form>
 
-      {/* 2. Controls Row: Search Scope, Search Profile, Frame Density, Rebuild/Resume, Worker Status */}
-      <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
-        <div className="flex flex-wrap items-center gap-3">
-          {/* Scope Selector */}
-          {onSearchScopeChange && (
-            <div className="flex items-center gap-1.5">
-              <span className="text-[11px] text-[var(--text-muted)]">{t("search.scope")}</span>
-              <div className="flex items-center rounded-lg border border-[var(--line)] bg-[var(--bg)] p-0.5">
-                <button
-                  type="button"
-                  onClick={() => onSearchScopeChange("video")}
-                  className={`rounded-md px-2.5 py-1 text-xs transition-colors ${
-                    searchScope === "video"
-                      ? "bg-[var(--panel)] font-semibold text-[var(--text)] shadow-sm"
-                      : "text-[var(--text-muted)] hover:text-[var(--text)]"
-                  }`}
-                >
-                  {t("search.scope.video")}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSearchScopeChange("all")}
-                  disabled={videoCount === 0}
-                  className={`rounded-md px-2.5 py-1 text-xs transition-colors disabled:opacity-50 ${
-                    searchScope === "all"
-                      ? "bg-[var(--panel)] font-semibold text-[var(--text)] shadow-sm"
-                      : "text-[var(--text-muted)] hover:text-[var(--text)]"
-                  }`}
-                >
-                  {t("search.scope.all")} ({videoCount})
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Mode Selector */}
-          <div className="flex items-center gap-1.5">
-            <span className="text-[11px] text-[var(--text-muted)]">{t("search.mode")}</span>
-            <div className="flex items-center rounded-lg border border-[var(--line)] bg-[var(--bg)] p-0.5">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
+        {onSearchScopeChange && (
+          <div role="group" aria-label={t("search.scope")} className="inline-flex max-w-full flex-wrap rounded-xl border border-[var(--line)] bg-[var(--bg)] p-0.5">
+            {(["video", "all"] as const).map(scope => (
               <button
+                key={scope}
                 type="button"
-                onClick={() => onSearchProfileChange("fast")}
-                className={`rounded-md px-2.5 py-1 text-xs transition-colors ${
-                  searchProfile === "fast"
-                    ? "bg-[var(--panel)] font-semibold text-[var(--text)] shadow-sm"
-                    : "text-[var(--text-muted)] hover:text-[var(--text)]"
-                }`}
+                onClick={() => onSearchScopeChange(scope)}
+                disabled={isSearching || (scope === "all" && !videoCount)}
+                aria-pressed={searchScope === scope}
+                className={segment(searchScope === scope)}
               >
-                Fast
+                {scope === "video" ? t("search.scope.video") : <>{t("search.scope.all")} ({videoCount})</>}
               </button>
-              <button
-                type="button"
-                onClick={() => onSearchProfileChange("accurate")}
-                className={`rounded-md px-2.5 py-1 text-xs transition-colors ${
-                  searchProfile === "accurate"
-                    ? "bg-[var(--panel)] font-semibold text-[var(--text)] shadow-sm"
-                    : "text-[var(--text-muted)] hover:text-[var(--text)]"
-                }`}
-              >
-                Accurate
-              </button>
-            </div>
-          </div>
-
-          {/* Frame Density Selector & Rebuild/Resume Buttons */}
-          <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="text-[11px] text-[var(--text-muted)]">{t("search.density")}</span>
-            <select
-              value={selectedDensity}
-              onChange={(e) => setSelectedDensity(Number(e.target.value))}
-              disabled={isCaptionRunning || isCaptionSubmitting}
-              className="rounded-lg border border-[var(--line)] bg-[var(--panel)] px-2.5 py-1 text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
-            >
-              <option value={4}>{t("search.density.4")}</option>
-              <option value={8}>{t("search.density.8")}</option>
-              <option value={12}>{t("search.density.12")}</option>
-              <option value={16}>{t("search.density.16")}</option>
-            </select>
-
-            {isInterrupted && (
-              <button
-                type="button"
-                onClick={() => onRebuildCaptions(selectedDensity, false)}
-                disabled={isCaptionSubmitting || !videoId}
-                className="inline-flex items-center gap-1 px-3 py-1 rounded-lg border border-amber-500/50 bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 text-xs font-semibold transition-all disabled:opacity-50 cursor-pointer"
-              >
-                <Play className="w-3 h-3" />
-                <span>{language === "th" ? "ทำต่อ" : "Resume"}</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => onRebuildCaptions(selectedDensity, true)}
-              disabled={isCaptionRunning || isCaptionSubmitting || !videoId}
-              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[var(--accent)] text-white hover:opacity-95 text-xs font-semibold shadow-sm transition-all disabled:opacity-50 cursor-pointer"
-              title={t("search.rebuildTooltip")}
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isCaptionSubmitting || isCaptionRunning ? "animate-spin" : ""}`} />
-              <span>{isCaptionSubmitting || isCaptionRunning ? t("search.rebuilding") : t("search.rebuildCaptions")}</span>
-            </button>
-
-            {isCaptionRunning && (
-              <button
-                type="button"
-                onClick={onCancelCaptions}
-                disabled={isCaptionCancelling}
-                className="inline-flex items-center gap-1 rounded-lg border border-rose-600/40 bg-rose-500/10 px-2.5 py-1 text-xs font-semibold text-rose-500 hover:bg-rose-500/20 transition-all disabled:opacity-50 cursor-pointer"
-                title={t("search.cancelTooltip")}
-              >
-                <span>{isCaptionCancelling ? t("search.cancelling") : t("search.cancel")}</span>
-              </button>
-            )}
-          </div>
-        </div>
-
-        {/* Right Side: Live Worker / Phase 2 Status Pill */}
-        {(videoId || searchScope === "all") && (
-          <div
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
-              workerOffline
-                ? "border-rose-500/40 bg-rose-500/10 text-rose-600 dark:text-rose-300"
-                : captionStatus?.status === "ready"
-                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                : "border-[var(--line)] bg-[var(--bg)] text-[var(--text-muted)]"
-            }`}
-          >
-            {searchScope === "all" ? (
-              <span>
-                {language === "th"
-                  ? `ค้นหาข้ามวิดีโอ (${videoCount} คลิป)`
-                  : `All Videos Scope (${videoCount})`}
-              </span>
-            ) : workerOffline ? (
-              <>
-                <WifiOff className="h-3.5 w-3.5" />
-                <span>{language === "th" ? "Worker :8011 ออฟไลน์" : "Worker :8011 Offline"}</span>
-              </>
-            ) : captionStatus?.status === "ready" ? (
-              <>
-                <ShieldCheck className="h-3.5 w-3.5" />
-                <span>
-                  {language === "th"
-                    ? `วิเคราะห์ครบ ${captionStatus.completed_count} ฉาก`
-                    : `${captionStatus.completed_count} scenes ready`}
-                </span>
-              </>
-            ) : (
-              <span>
-                {language === "th" ? "โหมดค้นหาวิดีโอที่เลือก" : "Selected Video Scope"}
-              </span>
-            )}
+            ))}
           </div>
         )}
+        <div role="group" aria-label={t("search.mode")} className="inline-flex rounded-xl border border-[var(--line)] bg-[var(--bg)] p-0.5">
+          {(["fast", "accurate"] as const).map(profile => (
+            <button
+              key={profile}
+              type="button"
+              disabled={isSearching}
+              onClick={() => onSearchProfileChange(profile)}
+              aria-pressed={searchProfile === profile}
+              className={segment(searchProfile === profile)}
+            >
+              {profile === "fast" ? "Fast" : "Accurate"}
+            </button>
+          ))}
+        </div>
+        <div className="flex flex-wrap items-center gap-1 sm:ml-auto">
+          <button type="button" aria-expanded={panel === "examples"} aria-controls={id + "-examples"}
+            onClick={e => { opener.current = e.currentTarget; setPanel(panel === "examples" ? null : "examples"); }} className={disclosure(panel === "examples")}>
+            <BookOpen aria-hidden="true" className="h-3.5 w-3.5" />
+            {t("search.examples")}
+            <ChevronDown aria-hidden="true" className={"h-3.5 w-3.5 " + (panel === "examples" ? "rotate-180" : "")} />
+          </button>
+          {videoId && (
+            <button type="button" aria-expanded={expandedSettings} aria-controls={id + "-settings"}
+              onClick={e => { opener.current = e.currentTarget; setPanel(expandedSettings ? null : "settings"); }} className={disclosure(expandedSettings)}>
+              <SlidersHorizontal aria-hidden="true" className="h-3.5 w-3.5" />
+              {th ? "ตั้งค่าฉาก" : "Scene settings"}
+            </button>
+          )}
+        </div>
+      </div>
+      <div id={id + "-hint"} role="status" className="text-xs leading-relaxed text-[var(--text-muted)]">
+        {isSearching ? t("search.searching") : !canSearch
+          ? (videoCount ? (th ? "เลือกวิดีโอในคลัง หรือค้นหาทุกวิดีโอ" : "Select a video or search all videos.")
+            : (th ? "นำเข้าวิดีโอก่อนเพื่อเริ่มค้นหา" : "Import a video to start searching."))
+          : <>{onSearchScopeChange && <>{scopeHint} · </>}{profileHint}</>}
       </div>
 
-      {/* 3. Caption / Triage Status Banner */}
-      {isInterrupted && (
-        <div className="flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-800 dark:text-amber-300">
-          <AlertTriangle className="h-3.5 w-3.5 flex-shrink-0" />
-          <span>
-            {language === "th"
-              ? `การสร้าง Caption/คัดกรองหยุดกลางคัน (${captionStatus?.completed_count || 0}/${captionStatus?.expected_count || 0} ฉาก) — กด "ทำต่อ" หรือใช้ Fast Search ได้ทันที`
-              : `Background triage/captions interrupted (${captionStatus?.completed_count || 0}/${captionStatus?.expected_count || 0} scenes) — click Resume or use Fast Search.`}
-          </span>
-        </div>
-      )}
-
-      {isErrorOrUnavailable && !isInterrupted && (
-        <div className="flex items-center gap-2 rounded-lg border border-amber-600/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-300">
-          <AlertTriangle className="h-3.5 w-3.5 flex-shrink-0" />
-          <span>
-            {captionStatus?.status === "cancelled"
-              ? t("search.captionCancelled")
-              : t("search.captionWarning")}
-          </span>
-        </div>
-      )}
-
-      {isCaptionRunning && (
-        <div className="flex items-center gap-2 rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-subtle)] px-3 py-1.5 text-xs text-[var(--accent)]">
-          <Loader2 className="h-3.5 w-3.5 animate-spin flex-shrink-0" />
-          <span>
-            {language === "th" ? "กำลังคัดกรองสิ่งผิดปกติและสร้าง Caption" : "Running Triage & Captions"}:{" "}
-            {language === "th" ? "ฉากที่" : "Scene"} {captionStatus?.completed_count || 0}/{captionStatus?.expected_count || 1} ({captionStatus?.progress_percent || 0}%)
-          </span>
-        </div>
-      )}
-
-      {/* 4. Example Query Categories & Chips */}
-      <div className="space-y-2 border-t border-[var(--line)] pt-2.5">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[11px] font-medium text-[var(--text-muted)]">{t("search.examples")}</span>
-          <div className="flex items-center rounded-lg border border-[var(--line)] bg-[var(--bg)] p-0.5 overflow-x-auto">
-            {currentExampleTabs.map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveTab(tab.id)}
-                className={`rounded-md px-2.5 py-0.5 text-xs whitespace-nowrap transition-colors ${
-                  activeTab === tab.id
-                    ? "bg-[var(--panel)] font-semibold text-[var(--text)] shadow-sm"
-                    : "text-[var(--text-muted)] hover:text-[var(--text)]"
-                }`}
-              >
+      <div id={id + "-examples"} hidden={panel !== "examples"}>
+        <div className="space-y-2 border-t border-[var(--line)] pt-2">
+          {recentQueries.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="mr-1 text-xs text-[var(--text-muted)]">{t("search.recent")}</span>
+              {recentQueries.map(query => (
+                <button key={query} type="button" disabled={isSearching} onClick={() => runSuggestion(query)} className={chip}>
+                  <span className="line-clamp-2" title={query}>{query}</span>
+                </button>
+              ))}
+            </div>
+          )}
+          <div role="group" aria-label={t("search.examples")} className="flex flex-wrap gap-1">
+            {currentExampleTabs.map(tab => (
+              <button key={tab.id} type="button" aria-pressed={activeTab === tab.id}
+                onClick={() => setActiveTab(tab.id)} className={segment(activeTab === tab.id)}>
                 {tab.label}
               </button>
             ))}
           </div>
-        </div>
-
-        {/* Chips for Active Category */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          {currentExampleTabs
-            .find((tItem) => tItem.id === activeTab)
-            ?.queries.map((q) => (
-              <button
-                key={q}
-                type="button"
-                onClick={() => {
-                  onSearchQueryChange(q);
-                  onSearch(q);
-                }}
-                className="rounded-lg border border-[var(--line)] bg-[var(--card-bg)] px-2.5 py-1 text-xs text-[var(--text)] transition-colors hover:border-[var(--line-strong)] hover:bg-[var(--card-hover)] cursor-pointer"
-              >
-                {q}
+          <div className="flex flex-wrap gap-1.5">
+            {availableExamples.map(query => (
+              <button key={query} type="button" disabled={isSearching} onClick={() => runSuggestion(query)} className={chip}>
+                {query}
               </button>
             ))}
+          </div>
         </div>
       </div>
-
-      {/* 5. Recent Search History Chips (only shown when user has actual searches) */}
-      {recentQueries.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5 pt-1 text-xs">
-          <span className="text-[11px] text-[var(--text-muted)]">{t("search.recent")}</span>
-          {recentQueries.map((item) => (
-            <button
-              key={item}
-              type="button"
-              onClick={() => {
-                onSearchQueryChange(item);
-                onSearch(item);
-              }}
-              className="rounded-md border border-[var(--line)] bg-[var(--tag-bg)] px-2 py-0.5 text-[11px] font-mono text-[var(--text-muted)] transition-colors hover:border-[var(--line-strong)] hover:text-[var(--text)] cursor-pointer"
-            >
-              {item}
-            </button>
-          ))}
-        </div>
+      {videoId && (
+        <>
+          <div hidden={!expandedSettings} id={id + "-settings"}>
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3 text-xs">
+              <span className="w-full leading-relaxed text-[var(--text-muted)]">
+                {th ? "สร้างคำบรรยายฉากสำหรับวิดีโอที่เลือกเท่านั้น" : "Build scene descriptions for the selected video only."}
+              </span>
+              <label htmlFor={id + "-density"} className="text-[var(--text-muted)]">{t("search.density")}</label>
+              <select
+                id={id + "-density"}
+                value={selectedDensity}
+                onChange={e => setSelectedDensity(Number(e.target.value))}
+                disabled={captionBusy}
+                className="min-h-9 min-w-0 max-w-full rounded-lg border border-[var(--line)] bg-[var(--panel)] px-2 text-[var(--text)] disabled:opacity-50"
+              >
+                <option value={4}>{t("search.density.4")}</option>
+                <option value={8}>{t("search.density.8")}</option>
+                <option value={12}>{t("search.density.12")}</option>
+                <option value={16}>{t("search.density.16")}</option>
+              </select>
+              <button type="button" onClick={() => onRebuildCaptions(selectedDensity, true)}
+                disabled={captionBusy} title={t("search.rebuildTooltip")}
+                className={"inline-flex items-center gap-1.5 " + chip}>
+                <RefreshCw aria-hidden="true" className={"h-3.5 w-3.5 " + (captionBusy ? "motion-safe:animate-spin" : "")} />
+                {captionBusy ? t("search.rebuilding") : t("search.rebuildCaptions")}
+              </button>
+              {captionStatus?.status === "ready" && (
+                <span className="inline-flex items-center gap-1.5 text-[var(--text-muted)]">
+                  <ShieldCheck aria-hidden="true" className="h-4 w-4" />
+                  {th ? "พร้อมค้นหา " + captionStatus.completed_count + " ฉาก" : captionStatus.completed_count + " scenes ready"}
+                </span>
+              )}
+            </div>
+          </div>
+          {captionBusy ? (
+            <div className="flex flex-wrap items-center gap-2 rounded-xl bg-[var(--accent-subtle)] px-3 py-2 text-xs text-[var(--text)]">
+              <Loader2 aria-hidden="true" className="h-4 w-4 motion-safe:animate-spin" />
+              <span role="status" className="flex-1 leading-relaxed">
+                {isCaptionCancelling ? t("search.cancelling") : (th ? "กำลังวิเคราะห์ฉาก" : "Analyzing scenes")}
+                {!isCaptionCancelling && !!captionStatus?.expected_count && (
+                  <> · {captionStatus.completed_count || 0}/{captionStatus.expected_count}</>
+                )}
+              </span>
+              {isCaptionRunning && (
+                <button type="button" onClick={onCancelCaptions} disabled={isCaptionCancelling}
+                  className={chip} title={t("search.cancelTooltip")}>
+                  {isCaptionCancelling ? t("search.cancelling") : t("search.cancel")}
+                </button>
+              )}
+            </div>
+          ) : (isInterrupted || isErrorOrUnavailable || workerOffline) && (
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-[var(--text)]">
+              <AlertTriangle aria-hidden="true" className="h-4 w-4 shrink-0" />
+              <span role="status" className="min-w-0 flex-1 leading-relaxed">
+                {isInterrupted
+                  ? (th ? "การวิเคราะห์ฉากหยุดชั่วคราว กดทำต่อหรือค้นหาแบบ Fast ได้" : "Scene analysis paused. Resume or search with Fast.")
+                  : workerOffline
+                    ? (th ? "ตัวช่วยวิเคราะห์ฉากออฟไลน์ ยังค้นหาแบบ Fast ได้" : "Scene analysis is offline. Fast search is still available.")
+                    : captionStatus?.status === "cancelled" ? t("search.captionCancelled") : t("search.captionWarning")}
+              </span>
+              {isInterrupted && (
+                <button type="button" onClick={() => onRebuildCaptions(selectedDensity, false)} className={"inline-flex items-center gap-1 " + chip}>
+                  <Play aria-hidden="true" className="h-3.5 w-3.5" />
+                  {th ? "ทำต่อ" : "Resume"}
+                </button>
+              )}
+            </div>
+          )}
+        </>
       )}
-    </div>
+    </section>
   );
 };
